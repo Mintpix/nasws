@@ -89,21 +89,44 @@
       checks = forAllSystems (
         pkgs:
         let
-          gatewayWithTests = self.packages.${pkgs.system}.gateway.overrideAttrs (_: { doCheck = true; });
-        in
-        {
-          gateway-tests = gatewayWithTests;
-          client-tests = pkgs.runCommand "nasws-client-tests"
-            {
-              nativeBuildInputs = [ pkgs.bun ];
-            }
-            ''
-              export HOME=$TMPDIR
-              cd ${self}
-              bun test
-              touch $out
+          # buildGoModule 的默认 checkPhase 只测 subPackages（CLI 包，无测试）；
+          # 这里显式跑全仓 go test ./...，并断网保证 vendor 完备。
+          gatewayTests = self.packages.${pkgs.system}.gateway.overrideAttrs (_: {
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              export GOCACHE=$TMPDIR/go-cache
+              export GOPROXY=off
+              go test ./...
+              runHook postCheck
             '';
-        }
+          });
+          base = {
+            gateway-tests = gatewayTests;
+            client-tests = pkgs.runCommand "nasws-client-tests"
+              {
+                nativeBuildInputs = [ pkgs.bun ];
+              }
+              ''
+                export HOME=$TMPDIR
+                cd ${self}
+                bun test
+                touch $out
+              '';
+          };
+          # NixOS module 的真实启动测试（含 VM）仅在 linux 上提供。
+          withVm =
+            if pkgs.system == "x86_64-linux" || pkgs.system == "aarch64-linux" then
+              base
+              // {
+                nixos-module = pkgs.testers.nixosTest (
+                  import ./nix/module-test.nix { inherit self; }
+                );
+              }
+            else
+              base;
+        in
+        withVm
       );
     };
 }

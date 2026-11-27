@@ -17,12 +17,13 @@
    ```
 
    按脚本输出把 `certs/ca.pem` 导入 Chromium 信任库，并在 `/etc/hosts` 加一行：
-   `127.0.0.1 nas.example.com`。
+   `127.0.0.1 nas.example.com`。证书 SAN 同时覆盖 `localhost`，验收页的
+   HTTPS 来源可直接复用同一 CA。
 
-2. **起一个内部环回服务**（任意能返回固定文本的 HTTP 服务，仅监听环回）：
+2. **启动环回 HTTP fixture**（只监听 127.0.0.1）：
 
    ```sh
-   echo 'hello from internal' | nc -l -p 8080 &   # 或使用你自己的服务
+   bun run tooling/fixture-internal.ts 8080
    ```
 
 3. **写本地网关配置** `config.json`（不入库）：
@@ -32,19 +33,19 @@
      "listen": "127.0.0.1:8443",
      "tls": { "certFile": "certs/server.pem", "keyFile": "certs/server.key" },
      "passwordFile": "./password",
-     "allowedOrigins": ["http://localhost:8081"],
+     "allowedOrigins": ["https://localhost:8081"],
      "resources": { "welcome": "http://127.0.0.1:8080/welcome" }
    }
    ```
 
    `password` 文件内容即密码（一行）。`allowedOrigins` 填验收页来源。
 
-4. **构建并启动验收页**：
+4. **构建并以 HTTPS 启动验收页**（同样使用本地 CA 签发的证书）：
 
    ```sh
    bun install
    bun run build:testpage
-   bun run testpage/serve.ts 8081
+   bun run testpage/serve.ts 8081 --cert certs/server.pem --key certs/server.key
    ```
 
 5. **启动网关**：
@@ -53,7 +54,7 @@
    go run ./gateway/cmd/nasws-gateway --config config.json
    ```
 
-6. **Chromium 打开** `http://localhost:8081/?host=nas.example.com&port=8443`：
+6. **Chromium 打开** `https://localhost:8081/?host=nas.example.com&port=8443`：
    填密码 → 连接并认证 → 请求 `welcome` → 观察状态码、响应头与响应体。
 
 ## 期望结果（对应连接规格场景）

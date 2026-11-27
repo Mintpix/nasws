@@ -4,13 +4,24 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "allowImportingTsExtensions": true,
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
-    "types": ["bun"],
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "bun"
+    ],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noFallthroughCasesInSwitch": true,
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["client/src/**/*.ts", "client/test/**/*.ts"]
+  "include": [
+    "client/src/**/*.ts",
+    "client/test/**/*.ts",
+    "testpage/**/*.ts",
+    "tooling/**/*.ts"
+  ]
 }

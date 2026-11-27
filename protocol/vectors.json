@@ -4,22 +4,34 @@
     {
       "name": "derived example 1.2.3.4:8080 (per natmap documented layout)",
       "aaaa": "2001:0000:0000:0000:0000:1f90:0102:0304",
-      "expect": { "port": 8080, "address": "1.2.3.4" }
+      "expect": {
+        "port": 8080,
+        "address": "1.2.3.4"
+      }
     },
     {
       "name": "compressed after 2001",
       "aaaa": "2001::1f90:0102:0304",
-      "expect": { "port": 8080, "address": "1.2.3.4" }
+      "expect": {
+        "port": 8080,
+        "address": "1.2.3.4"
+      }
     },
     {
       "name": "uppercase hex accepted",
       "aaaa": "2001:0000:0000:0000:0000:1F90:0102:0304",
-      "expect": { "port": 8080, "address": "1.2.3.4" }
+      "expect": {
+        "port": 8080,
+        "address": "1.2.3.4"
+      }
     },
     {
       "name": "port 65535 valid",
       "aaaa": "2001:0000:0000:0000:0000:ffff:0102:0304",
-      "expect": { "port": 65535, "address": "1.2.3.4" }
+      "expect": {
+        "port": 65535,
+        "address": "1.2.3.4"
+      }
     },
     {
       "name": "port 0 invalid",
@@ -47,5 +59,774 @@
       "expect": null
     }
   ],
-  "frames": []
+  "frames": [
+    {
+      "kind": "decode-ok",
+      "name": "AUTH pw",
+      "hex": "0100000000027077",
+      "expect": {
+        "type": "AUTH",
+        "requestId": 0,
+        "password": "pw"
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "AUTH 128-byte password at limit",
+      "hex": "0100000000804141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141",
+      "expect": {
+        "type": "AUTH",
+        "requestId": 0,
+        "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "AUTH_OK",
+      "hex": "0200000000",
+      "expect": {
+        "type": "AUTH_OK",
+        "requestId": 0
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "AUTH_FAIL",
+      "hex": "0300000000",
+      "expect": {
+        "type": "AUTH_FAIL",
+        "requestId": 0
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "REQUEST welcome rid=7",
+      "hex": "1000000007000777656c636f6d65",
+      "expect": {
+        "type": "REQUEST",
+        "requestId": 7,
+        "resourceId": "welcome"
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "RESPONSE_HEAD 200 two headers rid=7",
+      "hex": "110000000700c80002000c636f6e74656e742d74797065000a746578742f706c61696e0007782d6e6173777300027631",
+      "expect": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 7,
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/plain"
+          },
+          {
+            "name": "x-nasws",
+            "value": "v1"
+          }
+        ]
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "RESPONSE_HEAD 404 no headers rid=1",
+      "hex": "110000000101940000",
+      "expect": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 1,
+        "status": 404,
+        "headers": []
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "RESPONSE_HEAD 500 one header rid=7",
+      "hex": "110000000701f400010007782d6e6173777300027631",
+      "expect": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 7,
+        "status": 500,
+        "headers": [
+          {
+            "name": "x-nasws",
+            "value": "v1"
+          }
+        ]
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "BODY_CHUNK hello rid=7",
+      "hex": "120000000768656c6c6f",
+      "expect": {
+        "type": "BODY_CHUNK",
+        "requestId": 7,
+        "bodyHex": "68656c6c6f"
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "BODY_CHUNK empty rid=7",
+      "hex": "1200000007",
+      "expect": {
+        "type": "BODY_CHUNK",
+        "requestId": 7,
+        "bodyHex": ""
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "BODY_CHUNK binary rid=1",
+      "hex": "120000000100ff10",
+      "expect": {
+        "type": "BODY_CHUNK",
+        "requestId": 1,
+        "bodyHex": "00ff10"
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "RESPONSE_END rid=7",
+      "hex": "1300000007",
+      "expect": {
+        "type": "RESPONSE_END",
+        "requestId": 7
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "REQUEST_REJECTED unknown resource rid=7",
+      "hex": "200000000701",
+      "expect": {
+        "type": "REQUEST_REJECTED",
+        "requestId": 7,
+        "reason": 1
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "REQUEST_REJECTED over limit rid=7",
+      "hex": "200000000702",
+      "expect": {
+        "type": "REQUEST_REJECTED",
+        "requestId": 7,
+        "reason": 2
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "REQUEST_FAILED upstream rid=7",
+      "hex": "210000000701",
+      "expect": {
+        "type": "REQUEST_FAILED",
+        "requestId": 7,
+        "reason": 1
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "REQUEST_FAILED timeout rid=7",
+      "hex": "210000000702",
+      "expect": {
+        "type": "REQUEST_FAILED",
+        "requestId": 7,
+        "reason": 2
+      }
+    },
+    {
+      "kind": "decode-ok",
+      "name": "PROTOCOL_ERROR not authenticated",
+      "hex": "300000000003",
+      "expect": {
+        "type": "PROTOCOL_ERROR",
+        "requestId": 0,
+        "reason": 3
+      }
+    },
+    {
+      "kind": "decode-error",
+      "name": "two bytes only",
+      "hex": "0100"
+    },
+    {
+      "kind": "decode-error",
+      "name": "four bytes only",
+      "hex": "01000000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "unknown type 0x99",
+      "hex": "9900000000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH nonzero rid",
+      "hex": "0100000001027077"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH empty password",
+      "hex": "010000000000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH truncated password",
+      "hex": "01000000000570"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH password over 128",
+      "hex": "010000000081414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH invalid utf-8",
+      "hex": "010000000002fffe"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST rid=0",
+      "hex": "1000000000000777656c636f6d65"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST empty resource id",
+      "hex": "10000000070000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST truncated resource id",
+      "hex": "10000000070007777765"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST invalid utf-8",
+      "hex": "10000000070002fffe"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_HEAD status 100",
+      "hex": "110000000100640000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_HEAD status 199",
+      "hex": "110000000700c70000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_HEAD status 600",
+      "hex": "110000000702580000"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_HEAD 65 headers",
+      "hex": "110000000700c80041"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_HEAD truncated header value",
+      "hex": "110000000700c80001000a74657874"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_HEAD trailing bytes",
+      "hex": "110000000700c80000ff"
+    },
+    {
+      "kind": "decode-error",
+      "name": "RESPONSE_END with payload",
+      "hex": "13000000070a"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST_REJECTED no reason",
+      "hex": "2000000007"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST_REJECTED two reason bytes",
+      "hex": "20000000070102"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST_FAILED rid=0",
+      "hex": "210000000001"
+    },
+    {
+      "kind": "decode-error",
+      "name": "PROTOCOL_ERROR nonzero rid",
+      "hex": "300000000103"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH_OK with payload",
+      "hex": "0200000000ff"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH_FAIL nonzero rid",
+      "hex": "0300000001"
+    },
+    {
+      "kind": "encode",
+      "name": "AUTH pw",
+      "frame": {
+        "type": "AUTH",
+        "requestId": 0,
+        "password": "pw"
+      },
+      "hex": "0100000000027077"
+    },
+    {
+      "kind": "encode",
+      "name": "AUTH_OK",
+      "frame": {
+        "type": "AUTH_OK",
+        "requestId": 0
+      },
+      "hex": "0200000000"
+    },
+    {
+      "kind": "encode",
+      "name": "AUTH_FAIL",
+      "frame": {
+        "type": "AUTH_FAIL",
+        "requestId": 0
+      },
+      "hex": "0300000000"
+    },
+    {
+      "kind": "encode",
+      "name": "REQUEST welcome",
+      "frame": {
+        "type": "REQUEST",
+        "requestId": 7,
+        "resourceId": "welcome"
+      },
+      "hex": "1000000007000777656c636f6d65"
+    },
+    {
+      "kind": "encode",
+      "name": "RESPONSE_HEAD 200 two headers",
+      "frame": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 7,
+        "status": 200,
+        "headers": [
+          {
+            "name": "content-type",
+            "value": "text/plain"
+          },
+          {
+            "name": "x-nasws",
+            "value": "v1"
+          }
+        ]
+      },
+      "hex": "110000000700c80002000c636f6e74656e742d74797065000a746578742f706c61696e0007782d6e6173777300027631"
+    },
+    {
+      "kind": "encode",
+      "name": "RESPONSE_HEAD 404 empty",
+      "frame": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 1,
+        "status": 404,
+        "headers": []
+      },
+      "hex": "110000000101940000"
+    },
+    {
+      "kind": "encode",
+      "name": "BODY_CHUNK hello",
+      "frame": {
+        "type": "BODY_CHUNK",
+        "requestId": 7,
+        "bodyHex": "68656c6c6f"
+      },
+      "hex": "120000000768656c6c6f"
+    },
+    {
+      "kind": "encode",
+      "name": "BODY_CHUNK empty",
+      "frame": {
+        "type": "BODY_CHUNK",
+        "requestId": 7,
+        "bodyHex": ""
+      },
+      "hex": "1200000007"
+    },
+    {
+      "kind": "encode",
+      "name": "RESPONSE_END",
+      "frame": {
+        "type": "RESPONSE_END",
+        "requestId": 7
+      },
+      "hex": "1300000007"
+    },
+    {
+      "kind": "encode",
+      "name": "REQUEST_REJECTED",
+      "frame": {
+        "type": "REQUEST_REJECTED",
+        "requestId": 7,
+        "reason": 1
+      },
+      "hex": "200000000701"
+    },
+    {
+      "kind": "encode",
+      "name": "REQUEST_FAILED timeout",
+      "frame": {
+        "type": "REQUEST_FAILED",
+        "requestId": 7,
+        "reason": 2
+      },
+      "hex": "210000000702"
+    },
+    {
+      "kind": "encode",
+      "name": "PROTOCOL_ERROR duplicate rid",
+      "frame": {
+        "type": "PROTOCOL_ERROR",
+        "requestId": 0,
+        "reason": 4
+      },
+      "hex": "300000000004"
+    },
+    {
+      "kind": "encode-error",
+      "name": "AUTH empty password",
+      "frame": {
+        "type": "AUTH",
+        "requestId": 0,
+        "password": ""
+      }
+    },
+    {
+      "kind": "encode-error",
+      "name": "AUTH password over 128",
+      "frame": {
+        "type": "AUTH",
+        "requestId": 0,
+        "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "hex": "010000000081414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+    },
+    {
+      "kind": "encode-error",
+      "name": "AUTH nonzero rid",
+      "frame": {
+        "type": "AUTH",
+        "requestId": 1,
+        "password": "pw"
+      }
+    },
+    {
+      "kind": "encode-error",
+      "name": "REQUEST empty resource id",
+      "frame": {
+        "type": "REQUEST",
+        "requestId": 7,
+        "resourceId": ""
+      }
+    },
+    {
+      "kind": "encode-error",
+      "name": "REQUEST rid=0",
+      "frame": {
+        "type": "REQUEST",
+        "requestId": 0,
+        "resourceId": "welcome"
+      }
+    },
+    {
+      "kind": "encode-error",
+      "name": "RESPONSE_HEAD status 100",
+      "frame": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 7,
+        "status": 100,
+        "headers": []
+      }
+    },
+    {
+      "kind": "encode-error",
+      "name": "RESPONSE_HEAD too many headers",
+      "frame": {
+        "type": "RESPONSE_HEAD",
+        "requestId": 7,
+        "status": 200,
+        "headers": [
+          {
+            "name": "h0",
+            "value": "v"
+          },
+          {
+            "name": "h1",
+            "value": "v"
+          },
+          {
+            "name": "h2",
+            "value": "v"
+          },
+          {
+            "name": "h3",
+            "value": "v"
+          },
+          {
+            "name": "h4",
+            "value": "v"
+          },
+          {
+            "name": "h5",
+            "value": "v"
+          },
+          {
+            "name": "h6",
+            "value": "v"
+          },
+          {
+            "name": "h7",
+            "value": "v"
+          },
+          {
+            "name": "h8",
+            "value": "v"
+          },
+          {
+            "name": "h9",
+            "value": "v"
+          },
+          {
+            "name": "h10",
+            "value": "v"
+          },
+          {
+            "name": "h11",
+            "value": "v"
+          },
+          {
+            "name": "h12",
+            "value": "v"
+          },
+          {
+            "name": "h13",
+            "value": "v"
+          },
+          {
+            "name": "h14",
+            "value": "v"
+          },
+          {
+            "name": "h15",
+            "value": "v"
+          },
+          {
+            "name": "h16",
+            "value": "v"
+          },
+          {
+            "name": "h17",
+            "value": "v"
+          },
+          {
+            "name": "h18",
+            "value": "v"
+          },
+          {
+            "name": "h19",
+            "value": "v"
+          },
+          {
+            "name": "h20",
+            "value": "v"
+          },
+          {
+            "name": "h21",
+            "value": "v"
+          },
+          {
+            "name": "h22",
+            "value": "v"
+          },
+          {
+            "name": "h23",
+            "value": "v"
+          },
+          {
+            "name": "h24",
+            "value": "v"
+          },
+          {
+            "name": "h25",
+            "value": "v"
+          },
+          {
+            "name": "h26",
+            "value": "v"
+          },
+          {
+            "name": "h27",
+            "value": "v"
+          },
+          {
+            "name": "h28",
+            "value": "v"
+          },
+          {
+            "name": "h29",
+            "value": "v"
+          },
+          {
+            "name": "h30",
+            "value": "v"
+          },
+          {
+            "name": "h31",
+            "value": "v"
+          },
+          {
+            "name": "h32",
+            "value": "v"
+          },
+          {
+            "name": "h33",
+            "value": "v"
+          },
+          {
+            "name": "h34",
+            "value": "v"
+          },
+          {
+            "name": "h35",
+            "value": "v"
+          },
+          {
+            "name": "h36",
+            "value": "v"
+          },
+          {
+            "name": "h37",
+            "value": "v"
+          },
+          {
+            "name": "h38",
+            "value": "v"
+          },
+          {
+            "name": "h39",
+            "value": "v"
+          },
+          {
+            "name": "h40",
+            "value": "v"
+          },
+          {
+            "name": "h41",
+            "value": "v"
+          },
+          {
+            "name": "h42",
+            "value": "v"
+          },
+          {
+            "name": "h43",
+            "value": "v"
+          },
+          {
+            "name": "h44",
+            "value": "v"
+          },
+          {
+            "name": "h45",
+            "value": "v"
+          },
+          {
+            "name": "h46",
+            "value": "v"
+          },
+          {
+            "name": "h47",
+            "value": "v"
+          },
+          {
+            "name": "h48",
+            "value": "v"
+          },
+          {
+            "name": "h49",
+            "value": "v"
+          },
+          {
+            "name": "h50",
+            "value": "v"
+          },
+          {
+            "name": "h51",
+            "value": "v"
+          },
+          {
+            "name": "h52",
+            "value": "v"
+          },
+          {
+            "name": "h53",
+            "value": "v"
+          },
+          {
+            "name": "h54",
+            "value": "v"
+          },
+          {
+            "name": "h55",
+            "value": "v"
+          },
+          {
+            "name": "h56",
+            "value": "v"
+          },
+          {
+            "name": "h57",
+            "value": "v"
+          },
+          {
+            "name": "h58",
+            "value": "v"
+          },
+          {
+            "name": "h59",
+            "value": "v"
+          },
+          {
+            "name": "h60",
+            "value": "v"
+          },
+          {
+            "name": "h61",
+            "value": "v"
+          },
+          {
+            "name": "h62",
+            "value": "v"
+          },
+          {
+            "name": "h63",
+            "value": "v"
+          },
+          {
+            "name": "h64",
+            "value": "v"
+          },
+          {
+            "name": "h65",
+            "value": "v"
+          }
+        ]
+      }
+    }
+  ]
 }

@@ -56,6 +56,7 @@ const (
 	CloseAuthFailed     uint16 = 4001
 	CloseProtocolError  uint16 = 4002
 	CloseIdleTimeout    uint16 = 4003
+	CloseSlowClient     uint16 = 4004
 )
 
 // WSPath is the fixed upgrade path for protocol v1.

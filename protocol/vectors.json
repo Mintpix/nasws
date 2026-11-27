@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "ip4p": [
+    {
+      "name": "derived example 1.2.3.4:8080 (per natmap documented layout)",
+      "aaaa": "2001:0000:0000:0000:0000:1f90:0102:0304",
+      "expect": { "port": 8080, "address": "1.2.3.4" }
+    },
+    {
+      "name": "compressed after 2001",
+      "aaaa": "2001::1f90:0102:0304",
+      "expect": { "port": 8080, "address": "1.2.3.4" }
+    },
+    {
+      "name": "uppercase hex accepted",
+      "aaaa": "2001:0000:0000:0000:0000:1F90:0102:0304",
+      "expect": { "port": 8080, "address": "1.2.3.4" }
+    },
+    {
+      "name": "port 65535 valid",
+      "aaaa": "2001:0000:0000:0000:0000:ffff:0102:0304",
+      "expect": { "port": 65535, "address": "1.2.3.4" }
+    },
+    {
+      "name": "port 0 invalid",
+      "aaaa": "2001:0000:0000:0000:0000:0000:0102:0304",
+      "expect": null
+    },
+    {
+      "name": "non-zero middle group: teredo-like, not ip4p",
+      "aaaa": "2001:0000:1000:0000:0000:1f90:0102:0304",
+      "expect": null
+    },
+    {
+      "name": "wrong prefix 2002",
+      "aaaa": "2002:0000:0000:0000:0000:1f90:0102:0304",
+      "expect": null
+    },
+    {
+      "name": "only 7 groups without compression",
+      "aaaa": "2001:0:0:0:0:1f90:0102",
+      "expect": null
+    },
+    {
+      "name": "9 groups",
+      "aaaa": "2001:0000:0000:0000:0000:1f90:0102:0304:0001",
+      "expect": null
+    }
+  ],
+  "frames": []
+}

@@ -1,0 +1,13 @@
+# secrets — never commit (injected at deploy time)
+/config.json
+/password
+*.pem
+*.key
+/certs/
+
+# build & test artifacts
+/result
+/result-*
+node_modules/
+/dist/
+tests/.tmp/

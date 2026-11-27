@@ -1,0 +1,39 @@
+# nasws
+
+ nasws 是一个 TLS + WebSocket 网关：让浏览器客户端通过认证后，访问私有主机上一份**固定、受限的白名单环回 HTTP 资源**。Go 网关 + TypeScript 浏览器客户端 + Nix flake。
+
+> **状态：v1 开发中。** 线协议已定稿（见 [`protocol/`](protocol/README.md)），Go/TS 双实现与 flake 正在实施。
+
+## 安全模型（摘要）
+
+- TLS 在网关终止；生产配置**只支持 TLS**，无明文模式。
+- 密码作为 TLS 上的**首条应用消息**发送；服务端凭证校验完成前不向内部服务转发任何请求。
+- WebSocket 升级前按**精确 Origin 白名单**校验，缺失或不匹配一律拒绝。
+- 客户端只能请求**固定资源 ID**；服务端把 ID 映射到配置中的字面量环回 `GET`，不接受任意 URL、不跟随重定向。
+- 单连接在途请求有界（默认 8）；认证失败 / 资源被拒 / 连接中断三类结果可区分。
+
+## 服务发现（部署侧约定）
+
+客户端经 DNS-over-HTTPS 查询部署方配置的**元数据主机名**，按 [heiher/natmap](https://github.com/heiher/natmap) 的 IP4P AAAA 约定解析出公网端口；随后连接部署方配置的**固定连接主机名**，证书由浏览器正常校验。缺记录、畸形或歧义一律失败，不猜端口、不降级。
+
+## 使用（Nix flake）
+
+```sh
+nix run github:Mintpix/nasws -- --config /path/to/config.json
+```
+
+配置样例见 [`config.example.json`](config.example.json)。所有秘密（密码文件、证书私钥）**部署时注入**，不进仓库、不进 Nix store。NixOS 用户可直接启用 `services.nasws`（module 随 flake 提供）。
+
+## 开发
+
+```sh
+go test ./...      # 网关
+bun test           # TS 客户端与协议一致性
+nix flake check    # 交付面
+```
+
+协议一致性：Go 与 TS 各自独立验证 [`protocol/vectors.json`](protocol/vectors.json) 中的黄金向量。
+
+## 许可
+
+[MIT](LICENSE)

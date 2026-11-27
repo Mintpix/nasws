@@ -1,0 +1,14 @@
+{
+  "listen": "127.0.0.1:8443",
+  "tls": {
+    "certFile": "/etc/nasws/fullchain.pem",
+    "keyFile": "/etc/nasws/key.pem"
+  },
+  "passwordFile": "/etc/nasws/password",
+  "allowedOrigins": ["https://example.com"],
+  "resources": {
+    "welcome": "http://127.0.0.1:8080/welcome"
+  },
+  "limits": { "inFlight": 8 },
+  "timeouts": { "authSeconds": 10, "idleSeconds": 60, "requestSeconds": 30 }
+}

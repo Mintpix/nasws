@@ -53,9 +53,11 @@ type session struct {
 	log        *slog.Logger
 	httpClient *http.Client
 
-	sendq chan []byte
-	done  chan struct{}
-	once  sync.Once
+	sendq     chan []byte
+	closeCh   chan closeRequest
+	done      chan struct{}
+	closeOnce sync.Once
+	doneOnce  sync.Once
 
 	baseCtx context.Context
 
@@ -74,6 +76,7 @@ func newSession(cfg *Config, conn *websocket.Conn, client *http.Client, log *slo
 		log:        log,
 		httpClient: client,
 		sendq:      make(chan []byte, sendQueueCapacity),
+		closeCh:    make(chan closeRequest, 1),
 		done:       make(chan struct{}),
 		baseCtx:    baseCtx,
 		inflight:   make(map[uint32]*inflight),
@@ -319,20 +322,41 @@ func (s *session) sendBlockingRaw(data []byte) error {
 }
 
 // writeLoop is the single writer for this connection. A per-frame write
-// deadline bounds slow-client memory: blocking past it kills the connection.
+// deadline bounds slow-client memory; close requests are honored only after
+// the queue drains, guaranteeing terminal frames precede the close frame.
 func (s *session) writeLoop() {
+	write := func(msg []byte) bool {
+		wctx, cancel := context.WithTimeout(s.baseCtx, writeTimeoutSeconds*time.Second)
+		err := s.conn.Write(wctx, websocket.MessageBinary, msg)
+		cancel()
+		if err != nil {
+			s.hardClose()
+			return false
+		}
+		return true
+	}
 	for {
 		select {
 		case msg := <-s.sendq:
-			wctx, cancel := context.WithTimeout(s.baseCtx, writeTimeoutSeconds*time.Second)
-			err := s.conn.Write(wctx, websocket.MessageBinary, msg)
-			cancel()
-			if err != nil {
-				s.closeConn(0, "") // transport broken; tear down without handshake
+			if !write(msg) {
 				return
 			}
-		case <-s.done:
-			return
+		case cr := <-s.closeCh:
+			for {
+				select {
+				case msg := <-s.sendq:
+					if !write(msg) {
+						return
+					}
+				default:
+					if cr.code != 0 {
+						_ = s.conn.Close(websocket.StatusCode(cr.code), cr.reason)
+					}
+					_ = s.conn.CloseNow()
+					s.markDone()
+					return
+				}
+			}
 		}
 	}
 }
@@ -347,24 +371,57 @@ func (s *session) armIdle() {
 	s.idleTimer.Reset(time.Duration(s.cfg.IdleTime) * time.Second)
 }
 
-// closeConn performs the WebSocket close handshake (when code is non-zero)
-// and tears the connection down; idempotent.
+// closeRequest asks the write goroutine to perform the close handshake after
+// draining pending frames, so terminal frames always precede the close frame.
+type closeRequest struct {
+	code   uint16
+	reason string
+}
+
+// closeConn requests the WebSocket close handshake (when code is non-zero).
+// The write goroutine owns socket shutdown ordering; idempotent.
 func (s *session) closeConn(code uint16, reason string) {
-	s.once.Do(func() {
-		if code != 0 {
-			_ = s.conn.Close(websocket.StatusCode(code), reason)
+	if code == 0 {
+		s.hardClose()
+		return
+	}
+	s.closeOnce.Do(func() {
+		select {
+		case s.closeCh <- closeRequest{code: code, reason: reason}:
+		case <-s.done:
 		}
-		_ = s.conn.CloseNow()
-		close(s.done)
 	})
+}
+
+// hardClose drops the socket immediately (transport-level failure).
+func (s *session) hardClose() {
+	s.closeOnce.Do(func() {
+		_ = s.conn.CloseNow()
+		s.markDone()
+	})
+}
+
+func (s *session) markDone() {
+	s.doneOnce.Do(func() { close(s.done) })
+}
+
+// waitDone reports whether the session fully shut down within timeout.
+func (s *session) waitDone(timeout time.Duration) bool {
+	select {
+	case <-s.done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // teardown releases everything on connection end (CON-13): in-flight
 // requests are marked settled without success and upstreams cancelled.
+// Always runs, regardless of which path closed the socket.
 func (s *session) teardown() {
-	s.once.Do(func() {
+	s.closeOnce.Do(func() {
 		_ = s.conn.CloseNow()
-		close(s.done)
+		s.markDone()
 	})
 	if s.authTimer != nil {
 		s.authTimer.Stop()

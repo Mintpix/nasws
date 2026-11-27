@@ -46,12 +46,27 @@ func NewServer(cfg *Config, log *slog.Logger) *Server {
 	}
 }
 
-// Run serves until ctx is cancelled or the listener fails.
+// Run binds the configured address and serves until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
+	ln, err := s.Listen()
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Listen binds the TCP4 listener. Exposed so tests can learn the resolved
+// port when the config uses port 0.
+func (s *Server) Listen() (net.Listener, error) {
 	ln, err := net.Listen("tcp4", s.cfg.Listen)
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", s.cfg.Listen, err)
+		return nil, fmt.Errorf("listen %s: %w", s.cfg.Listen, err)
 	}
+	return ln, nil
+}
+
+// Serve serves TLS + WSS on an existing listener until ctx is cancelled.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	hs := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -59,7 +74,7 @@ func (s *Server) Run(ctx context.Context) error {
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	s.log.Info("nasws gateway listening", "addr", ln.Addr().String())
-	err = hs.ServeTLS(ln, "", "")
+	err := hs.ServeTLS(ln, "", "")
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -103,6 +118,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sess := newSession(s.cfg, conn, s.httpClient, s.log, r.Context())
 	sess.run()
+	// The write goroutine may still be draining queued terminal frames and
+	// performing the close handshake; wait for it before touching the socket.
+	if !sess.waitDone(3 * time.Second) {
+		s.log.Warn("session writer did not finish in time")
+	}
 	_ = conn.CloseNow()
 }
 

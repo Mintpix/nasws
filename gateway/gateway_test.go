@@ -60,6 +60,39 @@ func internalService(t *testing.T) (*httptest.Server, *counters) {
 	mux.HandleFunc("/never", func(w http.ResponseWriter, r *http.Request) {
 		c.never.Add(1)
 	})
+	mux.HandleFunc("/trickle", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 50*1024)
+		for i := range chunk {
+			chunk[i] = byte(i % 251)
+		}
+		// 供出 500 KiB，每块间隔 100ms：1s 的请求定时器必然中途触发。
+		for i := 0; i < 10; i++ {
+			if r.Context().Err() != nil {
+				c.canceled.Add(1)
+				return
+			}
+			w.Write(chunk)
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprint(w, "slow body")
+	})
+	mux.HandleFunc("/fast", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "fast body")
+	})
+	mux.HandleFunc("/partial", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "partial-")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		c.canceled.Add(1)
+	})
 	mux.HandleFunc("/hang", func(w http.ResponseWriter, r *http.Request) {
 		c.hang.Add(1)
 		<-r.Context().Done()
@@ -151,6 +184,10 @@ func baseConfig(t *testing.T, internalURL string) (*Config, *x509.CertPool) {
 			"big":     internalURL + "/big",
 			"redir":   internalURL + "/redirect",
 			"hang":    internalURL + "/hang",
+			"slow":    internalURL + "/slow",
+			"fast":    internalURL + "/fast",
+			"partial": internalURL + "/partial",
+			"trickle": internalURL + "/trickle",
 		},
 	}
 	return cfg, pool
@@ -570,4 +607,233 @@ func TestConfigRejectsInFlightOverWireLimit(t *testing.T) {
 	if err := cfg.validate(); err == nil {
 		t.Fatal("expected inFlight above wire limit to be rejected")
 	}
+}
+
+// TestRequestIDReuse: a finished request's ID must be reusable, and the old
+// entry's release must not touch the new one.
+func TestRequestIDReuse(t *testing.T) {
+	svc, c := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	e := startGateway(t, cfg, pool)
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn) // AUTH_OK
+
+	drain := func() {
+		for {
+			f := readFrame(t, conn)
+			if f.Type == protocol.TypeResponseEnd {
+				return
+			}
+		}
+	}
+	for i := 0; i < 3; i++ {
+		writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 5, ResourceID: "welcome"})
+		drain()
+	}
+	if got := c.welcome.Load(); got != 3 {
+		t.Fatalf("welcome hits = %d, want 3", got)
+	}
+
+	// Same ID while still in flight must be a protocol error.
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 6, ResourceID: "slow"})
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 6, ResourceID: "fast"})
+	f := readFrame(t, conn)
+	if f.Type != protocol.TypeProtocolError || f.Reason != protocol.ReasonDuplicateRequestID {
+		t.Fatalf("want PROTOCOL_ERROR(4), got %+v", f)
+	}
+}
+
+// TestInterleavedResponses: two in-flight requests complete out of order and
+// responses stay correlated by request ID.
+func TestInterleavedResponses(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	e := startGateway(t, cfg, pool)
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "slow"})
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 2, ResourceID: "fast"})
+
+	ends := map[uint32]int{}
+	bodies := map[uint32][]byte{}
+	for len(ends) < 2 {
+		f := readFrame(t, conn)
+		switch f.Type {
+		case protocol.TypeBodyChunk:
+			bodies[f.RequestID] = append(bodies[f.RequestID], f.Body...)
+		case protocol.TypeResponseEnd:
+			ends[f.RequestID]++
+		case protocol.TypeResponseHead:
+		default:
+			t.Fatalf("unexpected frame %+v", f)
+		}
+	}
+	if ends[1] != 1 || ends[2] != 1 {
+		t.Fatalf("terminal frames: %v", ends)
+	}
+	if string(bodies[2]) != "fast body" || string(bodies[1]) != "slow body" {
+		t.Fatalf("bodies misrouted: %q / %q", bodies[1], bodies[2])
+	}
+}
+
+// TestNoFramesAfterTerminal: once the request timer settles a request, no
+// further frame for that request ID may be sent (terminal frame is last).
+func TestNoFramesAfterTerminal(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	cfg.Timeouts = &Timeouts{RequestSeconds: 1}
+	cfg.Timeouts.IdleSeconds = 30 // don't let the idle timer confuse the test
+	e := startGateway(t, cfg, pool)
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "trickle"})
+	var sawFailed bool
+	for {
+		f := readFrame(t, conn)
+		if f.Type == protocol.TypeRequestFailed && f.RequestID == 1 {
+			sawFailed = true
+			break
+		}
+		if f.Type != protocol.TypeBodyChunk && f.Type != protocol.TypeResponseHead {
+			t.Fatalf("unexpected frame %+v", f)
+		}
+	}
+	if !sawFailed {
+		t.Fatal("expected REQUEST_FAILED")
+	}
+	// After the terminal frame nothing more may arrive for rid 1: a further
+	// read must time out rather than deliver a late BODY_CHUNK.
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	_, _, err := conn.Read(ctx)
+	if err == nil {
+		t.Fatal("received frames after the terminal frame")
+	}
+	if websocket.CloseStatus(err) != -1 && websocket.CloseStatus(err) != 0 {
+		t.Fatalf("connection should stay open after FAILED, got close %d", websocket.CloseStatus(err))
+	}
+}
+
+// TestPartialBodyDisconnect: disconnect mid-body cancels the upstream and
+// never reports success (CON-11/CON-13).
+func TestPartialBodyDisconnect(t *testing.T) {
+	svc, c := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	e := startGateway(t, cfg, pool)
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "partial"})
+
+	// Read the head and the partial chunk, then drop the connection.
+	head := readFrame(t, conn)
+	if head.Type != protocol.TypeResponseHead {
+		t.Fatalf("want head, got %+v", head)
+	}
+	chunk := readFrame(t, conn)
+	if chunk.Type != protocol.TypeBodyChunk {
+		t.Fatalf("want body chunk, got %+v", chunk)
+	}
+	_ = conn.CloseNow()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && c.canceled.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := c.canceled.Load(); got != 1 {
+		t.Fatalf("upstream cancelations = %d, want 1", got)
+	}
+}
+
+// TestSlowClientDropped: a client that stops reading is disconnected by the
+// per-frame write deadline; the in-flight request fails (never succeeds).
+func TestSlowClientDropped(t *testing.T) {
+	old := writeTimeoutSeconds
+	writeTimeoutSeconds = 300 * time.Millisecond
+	defer func() { writeTimeoutSeconds = old }()
+
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	e := startGateway(t, cfg, pool)
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "big"})
+
+	head := readFrame(t, conn)
+	if head.Type != protocol.TypeResponseHead {
+		t.Fatalf("want head, got %+v", head)
+	}
+	// Stop reading. The writer must hit the deadline and drop the socket.
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _, err := conn.Read(ctx)
+		cancel()
+		if err != nil {
+			if code := websocket.CloseStatus(err); code >= 4000 && code <= 4999 && code != 1006 {
+				t.Fatalf("slow client got clean close %d, want abnormal drop", code)
+			}
+			break
+		}
+	}
+}
+
+// TestServerShutdownCancelsUpstreams: cancelling the server context tears
+// down live sessions and their upstream requests.
+func TestServerShutdownCancelsUpstreams(t *testing.T) {
+	svc, c := internalService(t)
+	cfg, caPool := baseConfig(t, svc.URL)
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx, ln) }()
+
+	e := &env{gwAddr: ln.Addr().String(), pool: caPool}
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "hang"})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && c.hang.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if c.hang.Load() != 1 {
+		t.Fatal("upstream never reached internal service")
+	}
+
+	cancel() // shutdown
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("Serve returned %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after shutdown")
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && c.canceled.Load() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := c.canceled.Load(); got != 1 {
+		t.Fatalf("upstream cancelations after shutdown = %d, want 1", got)
+	}
+	_ = conn.CloseNow()
 }

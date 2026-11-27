@@ -27,6 +27,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	connsPerIP map[string]int
+	sessions   map[*session]struct{}
 }
 
 // NewServer builds a server for a validated config.
@@ -43,6 +44,7 @@ func NewServer(cfg *Config, log *slog.Logger) *Server {
 			},
 		},
 		connsPerIP: make(map[string]int),
+		sessions:   make(map[*session]struct{}),
 	}
 }
 
@@ -66,6 +68,8 @@ func (s *Server) Listen() (net.Listener, error) {
 }
 
 // Serve serves TLS + WSS on an existing listener until ctx is cancelled.
+// On cancellation every live session is torn down (hijacked connections are
+// not tracked by http.Server.Shutdown) before the listener stops.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	hs := &http.Server{
 		Handler:           s,
@@ -73,12 +77,46 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		TLSConfig:         tlsConfig(s.cfg),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
+	drained := make(chan struct{})
+	go func() {
+		<-ctx.Done()
+		s.shutdownSessions()
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+		close(drained)
+	}()
 	s.log.Info("nasws gateway listening", "addr", ln.Addr().String())
 	err := hs.ServeTLS(ln, "", "")
+	if ctx.Err() != nil {
+		<-drained
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+// shutdownSessions force-closes every live session and waits for their
+// goroutines to finish, so in-flight upstream requests are cancelled.
+func (s *Server) shutdownSessions() {
+	s.mu.Lock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	s.mu.Unlock()
+	for _, sess := range sessions {
+		sess.forceClose()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for _, sess := range sessions {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		sess.waitDone(remaining)
+	}
 }
 
 func tlsConfig(cfg *Config) *tls.Config {
@@ -117,12 +155,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sess := newSession(s.cfg, conn, s.httpClient, s.log, r.Context())
+	s.register(sess)
 	sess.run()
 	// The write goroutine may still be draining queued terminal frames and
 	// performing the close handshake; wait for it before touching the socket.
 	if !sess.waitDone(3 * time.Second) {
 		s.log.Warn("session writer did not finish in time")
 	}
+	s.unregister(sess)
 	_ = conn.CloseNow()
 }
 
@@ -156,4 +196,16 @@ func (s *Server) release(ip string) {
 		return
 	}
 	s.connsPerIP[ip]--
+}
+
+func (s *Server) register(sess *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[sess] = struct{}{}
+}
+
+func (s *Server) unregister(sess *session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, sess)
 }

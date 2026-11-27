@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Mintpix/nasws/protocol"
 )
@@ -31,9 +32,12 @@ const (
 	MaxAuthSeconds        = 60
 	MaxIdleSeconds        = 600
 	MaxRequestSeconds     = 600
-	writeTimeoutSeconds   = 10
 	sendQueueCapacity     = 64
 )
+
+// writeTimeoutSeconds is a package variable so tests can shrink it when
+// exercising slow-client teardown.
+var writeTimeoutSeconds = 10 * time.Second
 
 // TLSFiles points at the PEM cert chain and private key. Secrets stay out of
 // the config file itself (passwordFile is read at runtime).
@@ -100,8 +104,6 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
-var loopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost": true}
-
 // validate fills defaults and rejects missing or illegal settings.
 func (c *Config) validate() error {
 	host, portStr, err := net.SplitHostPort(c.Listen)
@@ -153,8 +155,12 @@ func (c *Config) validate() error {
 		if u.Scheme != "http" {
 			return fmt.Errorf("resource %s: internal services are loopback-only http, got %s", id, u.Scheme)
 		}
-		if !loopbackHosts[u.Hostname()] {
-			return fmt.Errorf("resource %s: target host is not loopback: %s", id, u.Hostname())
+		// Literal loopback IP only (127.0.0.0/8, ::1): a hostname — even
+		// "localhost" — could resolve differently and must never be trusted
+		// for internal traffic.
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("resource %s: target must be a literal loopback IP, got %q", id, u.Hostname())
 		}
 		c.resourceURLs[id] = u
 	}

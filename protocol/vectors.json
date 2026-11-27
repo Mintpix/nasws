@@ -10,6 +10,14 @@
       }
     },
     {
+      "name": "zero-compressed single groups",
+      "aaaa": "2001:0:0:0:0:1f90:102:304",
+      "expect": {
+        "port": 8080,
+        "address": "1.2.3.4"
+      }
+    },
+    {
       "name": "compressed after 2001",
       "aaaa": "2001::1f90:0102:0304",
       "expect": {
@@ -245,6 +253,16 @@
       }
     },
     {
+      "kind": "decode-ok",
+      "name": "REQUEST utf-8 multibyte resource id rid=3",
+      "hex": "10000000030006e6aca2e8bf8e",
+      "expect": {
+        "type": "REQUEST",
+        "requestId": 3,
+        "resourceId": "欢迎"
+      }
+    },
+    {
       "kind": "decode-error",
       "name": "two bytes only",
       "hex": "0100"
@@ -283,6 +301,16 @@
       "kind": "decode-error",
       "name": "AUTH invalid utf-8",
       "hex": "010000000002fffe"
+    },
+    {
+      "kind": "decode-error",
+      "name": "AUTH trailing bytes",
+      "hex": "0100000000027077ff"
+    },
+    {
+      "kind": "decode-error",
+      "name": "REQUEST trailing bytes",
+      "hex": "1000000007000777656c636f6d65ff"
     },
     {
       "kind": "decode-error",

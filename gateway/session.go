@@ -25,7 +25,8 @@ type inflight struct {
 }
 
 // finish marks the request settled and reports whether the caller won the
-// right to send the terminal frame.
+// right to send the terminal frame. Exactly one of (bridge, request timer,
+// teardown) ever wins; the winner is the sole producer of the terminal frame.
 func (e *inflight) finish() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -58,6 +59,9 @@ type session struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	doneOnce  sync.Once
+	// closeMu serializes all socket close operations (graceful handshake,
+	// CloseNow) which may arrive from the writer, timers, or shutdown.
+	closeMu sync.Mutex
 
 	baseCtx context.Context
 
@@ -198,7 +202,7 @@ func (s *session) handleRequest(frame protocol.Frame) {
 		if entry.finish() {
 			entry.cancel()
 			s.sendBlocking(protocol.Frame{Type: protocol.TypeRequestFailed, RequestID: frame.RequestID, Reason: protocol.ReasonRequestTimeout})
-			s.release(frame.RequestID)
+			s.release(frame.RequestID, entry)
 		}
 	})
 	go s.bridge(frame.RequestID, target, entry, ctx)
@@ -207,7 +211,7 @@ func (s *session) handleRequest(frame protocol.Frame) {
 // bridge performs the single allowlisted loopback GET and streams the
 // response back over the tunnel.
 func (s *session) bridge(rid uint32, target *url.URL, entry *inflight, ctx context.Context) {
-	defer s.release(rid)
+	defer s.release(rid, entry)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err == nil {
@@ -231,8 +235,12 @@ func (s *session) bridge(rid uint32, target *url.URL, entry *inflight, ctx conte
 
 // streamResponse sends RESPONSE_HEAD then BODY_CHUNK frames until EOF.
 // The terminal state is decided by the caller on success, or by the request
-// timer if it fires first; exactly one of them wins.
+// timer if it fires first; exactly one of them wins. Every body send is
+// preceded by a settled check so no frame can follow the terminal frame.
 func (s *session) streamResponse(rid uint32, entry *inflight, resp *http.Response) error {
+	if entry.isSettled() {
+		return errors.New("request settled before response head")
+	}
 	head, err := protocol.Encode(protocol.Frame{
 		Type:      protocol.TypeResponseHead,
 		RequestID: rid,
@@ -249,6 +257,11 @@ func (s *session) streamResponse(rid uint32, entry *inflight, resp *http.Respons
 	total := 0
 	for {
 		n, rerr := resp.Body.Read(buf)
+		if entry.isSettled() {
+			// Timer won while we were reading/sending; it already sent the
+			// terminal frame, so no further frames may be queued for this rid.
+			return errors.New("request settled while streaming")
+		}
 		if n > 0 {
 			total += n
 			if total > protocol.MaxResponseTotal {
@@ -275,10 +288,13 @@ func (s *session) streamResponse(rid uint32, entry *inflight, resp *http.Respons
 	}
 }
 
-func (s *session) release(rid uint32) {
+func (s *session) release(rid uint32, entry *inflight) {
 	s.mu.Lock()
-	delete(s.inflight, rid)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	// 只清除自己这一条：防止旧请求的释放误删复用同一 ID 的新请求。
+	if s.inflight[rid] == entry {
+		delete(s.inflight, rid)
+	}
 }
 
 func (s *session) protocolError(reason uint8) {
@@ -326,7 +342,7 @@ func (s *session) sendBlockingRaw(data []byte) error {
 // the queue drains, guaranteeing terminal frames precede the close frame.
 func (s *session) writeLoop() {
 	write := func(msg []byte) bool {
-		wctx, cancel := context.WithTimeout(s.baseCtx, writeTimeoutSeconds*time.Second)
+		wctx, cancel := context.WithTimeout(s.baseCtx, writeTimeoutSeconds)
 		err := s.conn.Write(wctx, websocket.MessageBinary, msg)
 		cancel()
 		if err != nil {
@@ -349,14 +365,19 @@ func (s *session) writeLoop() {
 						return
 					}
 				default:
+					s.closeMu.Lock()
 					if cr.code != 0 {
 						_ = s.conn.Close(websocket.StatusCode(cr.code), cr.reason)
 					}
 					_ = s.conn.CloseNow()
+					s.closeMu.Unlock()
 					s.markDone()
 					return
 				}
 			}
+		case <-s.done:
+			// Teardown or shutdown closed the socket and marked done.
+			return
 		}
 	}
 }
@@ -393,12 +414,14 @@ func (s *session) closeConn(code uint16, reason string) {
 	})
 }
 
-// hardClose drops the socket immediately (transport-level failure).
+// hardClose drops the socket immediately (transport-level failure, teardown,
+// shutdown). Unconditional: it must never be blocked by a queued graceful
+// close request.
 func (s *session) hardClose() {
-	s.closeOnce.Do(func() {
-		_ = s.conn.CloseNow()
-		s.markDone()
-	})
+	s.closeMu.Lock()
+	_ = s.conn.CloseNow()
+	s.closeMu.Unlock()
+	s.markDone()
 }
 
 func (s *session) markDone() {
@@ -415,12 +438,20 @@ func (s *session) waitDone(timeout time.Duration) bool {
 	}
 }
 
+// forceClose is used by the server on shutdown: drop the socket immediately
+// and release resources; in-flight requests fail without success frames.
+func (s *session) forceClose() {
+	s.teardown()
+}
+
 // teardown releases everything on connection end (CON-13): in-flight
 // requests are marked settled without success and upstreams cancelled.
 // Always runs, regardless of which path closed the socket.
 func (s *session) teardown() {
 	s.closeOnce.Do(func() {
+		s.closeMu.Lock()
 		_ = s.conn.CloseNow()
+		s.closeMu.Unlock()
 		s.markDone()
 	})
 	if s.authTimer != nil {

@@ -140,6 +140,9 @@ func Decode(data []byte) (Frame, error) {
 		if !utf8.Valid(pw) {
 			return Frame{}, badf("AUTH password is not valid UTF-8")
 		}
+		if len(payload) != 1+n {
+			return Frame{}, badf("AUTH has %d trailing bytes", len(payload)-1-n)
+		}
 		f.Password = append([]byte(nil), pw...)
 		return f, nil
 
@@ -172,6 +175,9 @@ func Decode(data []byte) (Frame, error) {
 		raw := payload[2 : 2+n]
 		if !utf8.Valid(raw) {
 			return Frame{}, badf("REQUEST resource id is not valid UTF-8")
+		}
+		if len(payload) != 2+n {
+			return Frame{}, badf("REQUEST has %d trailing bytes", len(payload)-2-n)
 		}
 		f.ResourceID = string(raw)
 		return f, nil

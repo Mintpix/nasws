@@ -102,6 +102,7 @@ export function decodeFrame(data: Uint8Array): Frame {
       if (payload.length < 1 + n) throw new FrameError("AUTH truncated password");
       const pw = payload.slice(1, 1 + n);
       utf8(pw, "password"); // validation only
+      if (payload.length !== 1 + n) throw new FrameError("AUTH has trailing bytes");
       return { type, requestId: 0, password: pw };
     }
     case MessageType.AUTH_OK:
@@ -117,7 +118,10 @@ export function decodeFrame(data: Uint8Array): Frame {
       if (n === 0) throw new FrameError("REQUEST resource id must not be empty");
       if (n > Limits.CREDENTIAL) throw new FrameError("REQUEST resource id longer than limit");
       if (payload.length < 2 + n) throw new FrameError("REQUEST truncated resource id");
-      return { type, requestId, resourceId: utf8(payload.subarray(2, 2 + n), "resource id") };
+      const raw = payload.subarray(2, 2 + n);
+      utf8(raw, "resource id");
+      if (payload.length !== 2 + n) throw new FrameError("REQUEST has trailing bytes");
+      return { type, requestId, resourceId: utf8(raw, "resource id") };
     }
     case MessageType.RESPONSE_HEAD: {
       if (requestId === 0) throw new FrameError("RESPONSE_HEAD requires a non-zero request id");

@@ -14,6 +14,7 @@ import {
   decodeFrame,
   encodeFrame,
 } from "./frames.ts";
+import { createWebSocket } from "./socket.ts";
 
 export type TunnelState = "connecting" | "authenticating" | "ready" | "closed";
 
@@ -43,12 +44,42 @@ export type ConnectOptions = {
   port: number;
   /** 共享密码；作为 TLS 后首条应用消息发送（SEC-02：不持久化）。 */
   password: string;
-  /**
-   * WebSocket 工厂注入点，仅供测试使用（默认浏览器/Bun 全局 WebSocket，
-   * 固定 wss://host:port/ws）。生产代码不得传入自定义工厂。
-   */
-  makeWebSocket?: (url: string) => WebSocket;
+  /** 建连与认证的总时限（毫秒）；超时后放弃并关闭。默认 15000。 */
+  handshakeTimeoutMs?: number;
 };
+
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+
+export class ValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ValidationError";
+  }
+}
+
+function assertValidHost(host: string): void {
+  if (!/^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host) || host.includes("..")) {
+    throw new ValidationError(`invalid connection hostname: ${JSON.stringify(host)}`);
+  }
+}
+
+function assertValidPort(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ValidationError(`invalid port: ${port}`);
+  }
+}
+
+function assertValidPassword(password: string): void {
+  const bytes = new TextEncoder().encode(password);
+  if (bytes.length === 0) throw new ValidationError("password must not be empty");
+  if (bytes.length > Limits.CREDENTIAL) throw new ValidationError("password longer than wire limit");
+}
+
+function assertValidResourceId(resourceId: string): void {
+  const bytes = new TextEncoder().encode(resourceId);
+  if (bytes.length === 0) throw new ValidationError("resource id must not be empty");
+  if (bytes.length > Limits.CREDENTIAL) throw new ValidationError("resource id longer than wire limit");
+}
 
 type inflight = {
   head?: { status: number; headers: Array<{ name: string; value: string }> };
@@ -63,21 +94,27 @@ export class NasTunnel {
   #ws: WebSocket;
   #nextRequestId = 1;
   #inflight = new Map<number, inflight>();
+  /** 认证消息发出后立即清空；凭证不驻留内存。 */
+  #password: string | null;
   #authResolve?: () => void;
   #authReject?: (e: TunnelError) => void;
   #closeListeners = new Set<(state: TunnelState, error?: TunnelError) => void>();
 
-  private constructor(private readonly options: ConnectOptions, ws: WebSocket) {
+  private constructor(ws: WebSocket, password: string) {
     this.#ws = ws;
+    this.#password = password;
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       this.#state = "authenticating";
-      // 凭证作为 TLS 后首条应用消息（CON-03）。
+      // 凭证作为 TLS 后首条应用消息（CON-03）；发出后立即丢弃（SEC-02）。
       const encoder = new TextEncoder();
+      const password = this.#password;
+      this.#password = null;
+      if (password === null) return this.#protocolViolation();
       this.#send({
         type: MessageType.AUTH,
         requestId: 0,
-        password: encoder.encode(options.password),
+        password: encoder.encode(password),
       });
     };
     ws.onmessage = (event) => this.#onMessage(event);
@@ -87,17 +124,37 @@ export class NasTunnel {
     };
   }
 
-  /** 建连并完成认证；失败抛 TunnelError。 */
+  /** 建连并完成认证；失败抛 TunnelError / ValidationError。 */
   static connect(options: ConnectOptions): Promise<NasTunnel> {
+    try {
+      assertValidHost(options.host);
+      assertValidPort(options.port);
+      assertValidPassword(options.password);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const url = `wss://${options.host}:${options.port}${"/ws"}`;
-    const ws = (options.makeWebSocket ?? ((u: string) => new WebSocket(u)))(url);
+    const ws = createWebSocket(url);
     return new Promise<NasTunnel>((resolve, reject) => {
-      const tunnel = new NasTunnel(options, ws);
+      const tunnel = new NasTunnel(ws, options.password);
+      const timeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          /* already closed */
+        }
+        reject(new TunnelError("closed", "handshake or authentication timed out"));
+      }, timeoutMs);
       tunnel.#authResolve = () => {
+        clearTimeout(timer);
         tunnel.#state = "ready";
         resolve(tunnel);
       };
-      tunnel.#authReject = (e) => reject(e);
+      tunnel.#authReject = (e) => {
+        clearTimeout(timer);
+        reject(e);
+      };
     });
   }
 
@@ -119,6 +176,11 @@ export class NasTunnel {
     if (this.#state !== "ready") {
       return Promise.reject(new TunnelError("closed", `tunnel not ready (state=${this.#state})`));
     }
+    try {
+      assertValidResourceId(resourceId);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const requestId = this.#nextRequestId++;
     return new Promise<TunnelResponse>((resolve, reject) => {
       this.#inflight.set(requestId, { body: [], total: 0, resolve, reject });
@@ -135,7 +197,11 @@ export class NasTunnel {
     try {
       this.#ws.send(encodeFrame(frame));
     } catch (e) {
-      this.#failAll(new TunnelError("closed", `send failed: ${String(e)}`));
+      const err = new TunnelError("closed", `send failed: ${String(e)}`);
+      // 认证阶段的发送失败必须立即让 connect() 的 Promise 失败。
+      this.#authReject?.(err);
+      this.#authReject = undefined;
+      this.#failAll(err);
     }
   }
 

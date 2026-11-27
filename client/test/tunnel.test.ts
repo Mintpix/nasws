@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, afterAll } from "bun:test";
 import { MessageType, decodeFrame, encodeFrame } from "../src/frames.ts";
-import { NasTunnel, TunnelError } from "../src/tunnel.ts";
+import { NasTunnel, TunnelError, ValidationError } from "../src/tunnel.ts";
+import { setWebSocketFactoryForTests } from "../src/socket.ts";
 import type { Frame } from "../src/frames.ts";
 
 // 用 Bun.serve 的 WebSocket 实现充当"假网关"，走 ws://（经注入的工厂）。
@@ -79,6 +80,7 @@ function startFakeGateway(opts: FakeGatewayOptions): { port: number; close: () =
 }
 
 const wsOverTcp = (url: string) => new WebSocket(url.replace("wss://", "ws://"));
+setWebSocketFactoryForTests(wsOverTcp);
 
 describe("NasTunnel against a fake gateway", () => {
   test("connect, authenticate, request and aggregate response", async () => {
@@ -94,7 +96,6 @@ describe("NasTunnel against a fake gateway", () => {
       host: "127.0.0.1",
       port: gw.port,
       password: "pw",
-      makeWebSocket: wsOverTcp,
     });
     expect(tunnel.state).toBe("ready");
 
@@ -110,7 +111,7 @@ describe("NasTunnel against a fake gateway", () => {
     const gw = startFakeGateway({ password: "pw", authMode: "fail" });
     deferClose(gw.close);
     await expect(
-      NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "nope", makeWebSocket: wsOverTcp }),
+      NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "nope" }),
     ).rejects.toMatchObject({ name: "TunnelError", kind: "auth" });
   });
 
@@ -120,7 +121,7 @@ describe("NasTunnel against a fake gateway", () => {
       resources: { welcome: { status: 200, body: "x" } },
     });
     deferClose(gw.close);
-    const tunnel = await NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "pw", makeWebSocket: wsOverTcp });
+    const tunnel = await NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "pw" });
     await expect(tunnel.request("nope")).rejects.toMatchObject({ kind: "rejected", detail: { reason: 1 } });
     tunnel.close();
   });
@@ -128,7 +129,7 @@ describe("NasTunnel against a fake gateway", () => {
   test("disconnect fails all in-flight requests (CON-13 client side)", async () => {
     const gw = startFakeGateway({ password: "pw" });
     deferClose(gw.close);
-    const tunnel = await NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "pw", makeWebSocket: wsOverTcp });
+    const tunnel = await NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "pw" });
     const pending = tunnel.request("anything");
     tunnel.close();
     await expect(pending).rejects.toMatchObject({ kind: "closed" });
@@ -139,14 +140,13 @@ describe("NasTunnel against a fake gateway", () => {
     const gw = startFakeGateway({ password: "pw" });
     deferClose(gw.close);
     // 未认证的隧道无法直接构造——通过 closed 状态断言语义。
-    const tunnel = await NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "pw", makeWebSocket: wsOverTcp });
+    const tunnel = await NasTunnel.connect({ host: "127.0.0.1", port: gw.port, password: "pw" });
     tunnel.close();
     await expect(tunnel.request("welcome")).rejects.toMatchObject({ kind: "closed" });
   });
 });
 
 const closers: Array<() => void> = [];
-import { afterAll } from "bun:test";
 function deferClose(close: () => void): void {
   closers.push(close);
 }

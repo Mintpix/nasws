@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>nasws 本地验收页</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+  fieldset { border: 1px solid #8884; border-radius: 8px; margin-bottom: 1rem; }
+  label { display: block; font-size: 0.85rem; margin: 0.5rem 0 0.15rem; }
+  input { width: 100%; box-sizing: border-box; padding: 0.4rem; border: 1px solid #8886; border-radius: 6px; }
+  button { padding: 0.45rem 0.9rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; margin-right: 0.4rem; }
+  #state { font-weight: 600; }
+  #log { white-space: pre-wrap; border: 1px solid #8884; border-radius: 8px; padding: 0.75rem; min-height: 8rem;
+         font-family: ui-monospace, monospace; font-size: 0.85rem; }
+  .err { color: #c0392b; } .ok { color: #1e8e3e; }
+</style>
+</head>
+<body>
+<h1>nasws 本地验收页</h1>
+<p>本页用于在 Chromium 中走完「WSS 建连 → 密码认证 → 读取白名单环回资源」的受控闭环（S1–S9、S11–S13）。部署验收（S10）见项目验收文档。</p>
+
+<fieldset>
+  <legend>服务发现（可选）</legend>
+  <label>元数据主机名（IP4P AAAA，如 nas6.example.com）</label>
+  <input id="metadataHost" placeholder="nas6.example.com" />
+  <button id="discover">经 DoH 解析端口</button>
+  <span id="discoverResult"></span>
+</fieldset>
+
+<fieldset>
+  <legend>连接</legend>
+  <label>连接主机名（证书校验对象，如 nas.example.com）</label>
+  <input id="host" placeholder="nas.example.com" />
+  <label>端口</label>
+  <input id="port" type="number" placeholder="8443" />
+  <label>密码（仅保存在内存，不持久化）</label>
+  <input id="password" type="password" autocomplete="off" />
+  <button id="connect">连接并认证</button>
+  <button id="disconnect">断开</button>
+  <span>状态：<span id="state">未连接</span></span>
+</fieldset>
+
+<fieldset>
+  <legend>请求</legend>
+  <label>资源 ID</label>
+  <input id="resource" placeholder="welcome" />
+  <button id="request">请求资源</button>
+</fieldset>
+
+<fieldset>
+  <legend>结果日志</legend>
+  <div id="log"></div>
+</fieldset>
+
+<script type="module" src="./bundle.js"></script>
+</body>
+</html>

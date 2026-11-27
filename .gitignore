@@ -10,4 +10,5 @@
 /result-*
 node_modules/
 /dist/
+/testpage/dist/
 tests/.tmp/

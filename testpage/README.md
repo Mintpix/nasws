@@ -1,0 +1,72 @@
+# 本地受控验收（S1–S9、S11–S13）
+
+> 目标：在 Chromium 中走完「WSS 建连 → 密码认证 → 读取白名单环回文本资源」，
+> 证书链与主机名**真实校验**（本地受信 CA，不关闭校验、不降级）。
+> 公网验收（S10）另见部署侧文档，不在本文件范围。
+
+## 前置
+
+- Bun、Go、openssl、Chromium。
+
+## 步骤
+
+1. **生成测试证书**（以 `nas.example.com` 为例，占位主机名按本地实际替换）：
+
+   ```sh
+   ./tooling/gen-cert.sh nas.example.com
+   ```
+
+   按脚本输出把 `certs/ca.pem` 导入 Chromium 信任库，并在 `/etc/hosts` 加一行：
+   `127.0.0.1 nas.example.com`。
+
+2. **起一个内部环回服务**（任意能返回固定文本的 HTTP 服务，仅监听环回）：
+
+   ```sh
+   echo 'hello from internal' | nc -l -p 8080 &   # 或使用你自己的服务
+   ```
+
+3. **写本地网关配置** `config.json`（不入库）：
+
+   ```json
+   {
+     "listen": "127.0.0.1:8443",
+     "tls": { "certFile": "certs/server.pem", "keyFile": "certs/server.key" },
+     "passwordFile": "./password",
+     "allowedOrigins": ["http://localhost:8081"],
+     "resources": { "welcome": "http://127.0.0.1:8080/welcome" }
+   }
+   ```
+
+   `password` 文件内容即密码（一行）。`allowedOrigins` 填验收页来源。
+
+4. **构建并启动验收页**：
+
+   ```sh
+   bun install
+   bun run build:testpage
+   bun run testpage/serve.ts 8081
+   ```
+
+5. **启动网关**：
+
+   ```sh
+   go run ./gateway/cmd/nasws-gateway --config config.json
+   ```
+
+6. **Chromium 打开** `http://localhost:8081/?host=nas.example.com&port=8443`：
+   填密码 → 连接并认证 → 请求 `welcome` → 观察状态码、响应头与响应体。
+
+## 期望结果（对应连接规格场景）
+
+| 操作 | 期望 |
+| --- | --- |
+| 正确密码 | 状态「已认证」（S3） |
+| 错误密码 | 显示 auth 失败，可与断线区分（S5） |
+| 请求白名单资源 | 返回约定的状态码、响应头与响应体（S7） |
+| 请求白名单外资源 | 显示被拒，内部服务无越界请求（S8） |
+| 认证前发请求 | 连接被协议错误关闭（S6） |
+| 请求中断开连接 | 请求以失败结束，不显示成功（S9） |
+| 使用不受信证书 | TLS 失败，无降级（S11） |
+| 构建产物与浏览器存储 | 无凭证残留（S12，检查 localStorage） |
+
+记录结果时注明代码版本（`git rev-parse HEAD`）。

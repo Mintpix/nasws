@@ -22,7 +22,24 @@
 nix run github:Mintpix/nasws -- --config /path/to/config.json
 ```
 
-配置样例见 [`config.example.json`](config.example.json)。所有秘密（密码文件、证书私钥）**部署时注入**，不进仓库、不进 Nix store。NixOS 用户可直接启用 `services.nasws`（module 随 flake 提供）。
+配置样例见 [`config.example.json`](config.example.json)。所有秘密（密码文件、证书私钥）**部署时注入**，不进仓库、不进 Nix store。NixOS 用户可直接启用 `services.nasws`（module 随 flake 提供，secrets 走 systemd `LoadCredential`）：
+
+```nix
+services.nasws = {
+  enable = true;
+  package = nasws.packages.${pkgs.system}.default;
+  listen = "192.168.1.10:8443";
+  certFile = "/var/lib/nasws/fullchain.pem";
+  keyFile = "/var/lib/nasws/key.pem";
+  passwordFile = "/var/lib/nasws/password";
+  allowedOrigins = [ "https://example.com" ];
+  resources = { welcome = "http://127.0.0.1:8080/welcome"; };
+};
+```
+
+## 本地验收
+
+受控闭环（Chromium + 本地受信 CA）的操作清单见 [`testpage/README.md`](testpage/README.md)；验收页源码在 [`testpage/`](testpage/)。
 
 ## 开发
 

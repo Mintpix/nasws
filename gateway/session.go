@@ -477,12 +477,18 @@ func (s *session) teardown() {
 	}
 }
 
-// filterHeaders drops hop-by-hop and length headers, caps count and sizes.
+// filterHeaders forwards only explicitly allowlisted response headers
+// (契约：只转发明确允许的响应头；黑名单永远追不完新的泄漏面)。
+var allowedForwardHeaders = map[string]bool{
+	"content-type":     true,
+	"content-language": true,
+	"cache-control":    true,
+}
+
 func filterHeaders(h http.Header) []protocol.Header {
 	out := make([]protocol.Header, 0, len(h))
 	for name, values := range h {
-		switch lower(name) {
-		case "content-length", "transfer-encoding", "connection":
+		if !allowedForwardHeaders[lower(name)] {
 			continue
 		}
 		if len(out) >= protocol.MaxHeaders {

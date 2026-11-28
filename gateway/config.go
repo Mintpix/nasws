@@ -12,7 +12,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Mintpix/nasws/protocol"
 )
@@ -34,10 +33,6 @@ const (
 	MaxRequestSeconds     = 600
 	sendQueueCapacity     = 64
 )
-
-// writeTimeoutSeconds is a package variable so tests can shrink it when
-// exercising slow-client teardown.
-var writeTimeoutSeconds = 10 * time.Second
 
 // TLSFiles points at the PEM cert chain and private key. Secrets stay out of
 // the config file itself (passwordFile is read at runtime).

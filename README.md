@@ -2,7 +2,7 @@
 
  nasws 是一个 TLS + WebSocket 网关：让浏览器客户端通过认证后，访问私有主机上一份**固定、受限的白名单环回 HTTP 资源**。Go 网关 + TypeScript 浏览器客户端 + Nix flake。
 
-> **状态：v1 开发中。** 线协议已定稿（见 [`protocol/`](protocol/README.md)），Go/TS 双实现与 flake 正在实施。
+> **状态：部分验证，尚未交付。** Go/TS、flake/NixOS module、CI 与验收页已有实现；Go 网关生命周期与队列 deadline 修复正在验证。浏览器验收需重新确认 S9，且 TypeScript/DoH、Chromium/TLS 证据、Nix/消费者/VM、隐私与历史复检仍待验证。S10 公网验收由用户执行，仍未通过。
 
 ## 安全模型（摘要）
 
@@ -39,7 +39,7 @@ services.nasws = {
 
 ## 本地验收
 
-受控闭环（Chromium + 本地受信 CA）的操作清单见 [`testpage/README.md`](testpage/README.md)；验收页源码在 [`testpage/`](testpage/)。
+受控闭环（Chromium + 本地受信 CA）的操作清单见 [`testpage/README.md`](testpage/README.md)；当前 S9 浏览器结果仍需独立重跑确认。验收页源码在 [`testpage/`](testpage/)。
 
 ## 开发
 

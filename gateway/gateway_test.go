@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,25 +32,43 @@ import (
 // ---------- test infrastructure ----------
 
 type counters struct {
-	welcome  atomic.Int64
-	redirect atomic.Int64
-	never    atomic.Int64
-	canceled atomic.Int64
-	hang     atomic.Int64
+	welcome      atomic.Int64
+	redirect     atomic.Int64
+	never        atomic.Int64
+	canceled     atomic.Int64
+	hang         atomic.Int64
+	slowCanceled chan struct{}
+	welcomeHits  chan struct{}
+	floodHits    chan struct{}
 }
 
 func internalService(t *testing.T) (*httptest.Server, *counters) {
 	t.Helper()
-	c := &counters{}
+	c := &counters{slowCanceled: make(chan struct{}, 1), welcomeHits: make(chan struct{}, 16), floodHits: make(chan struct{}, 32)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/welcome", func(w http.ResponseWriter, r *http.Request) {
 		c.welcome.Add(1)
+		select {
+		case c.welcomeHits <- struct{}{}:
+		default:
+		}
 		w.Header().Set("Content-Type", "text/plain")
 		w.Header().Set("X-Nasws", "v1")
 		fmt.Fprint(w, "hello from internal")
 	})
 	mux.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
 		body := make([]byte, 300*1024)
+		for i := range body {
+			body[i] = byte(i % 251)
+		}
+		w.Write(body)
+	})
+	mux.HandleFunc("/flood", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case c.floodHits <- struct{}{}:
+		default:
+		}
+		body := make([]byte, protocol.MaxResponseTotal)
 		for i := range body {
 			body[i] = byte(i % 251)
 		}
@@ -68,7 +89,7 @@ func internalService(t *testing.T) (*httptest.Server, *counters) {
 			chunk[i] = byte(i % 251)
 		}
 		// 供出 500 KiB，每块间隔 100ms：1s 的请求定时器必然中途触发。
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			if r.Context().Err() != nil {
 				c.canceled.Add(1)
 				return
@@ -76,6 +97,27 @@ func internalService(t *testing.T) (*httptest.Server, *counters) {
 			w.Write(chunk)
 			w.(http.Flusher).Flush()
 			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	mux.HandleFunc("/slowbody", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, 64*1024)
+		for i := range chunk {
+			chunk[i] = byte(i % 251)
+		}
+		for range 16 {
+			if r.Context().Err() != nil {
+				c.canceled.Add(1)
+				select {
+				case c.slowCanceled <- struct{}{}:
+				default:
+				}
+				return
+			}
+			w.Write(chunk)
+			w.(http.Flusher).Flush()
+			time.Sleep(80 * time.Millisecond)
 		}
 	})
 	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
@@ -180,14 +222,16 @@ func baseConfig(t *testing.T, internalURL string) (*Config, *x509.CertPool) {
 		PasswordFile:   passwordFile(t, "correct horse"),
 		AllowedOrigins: []string{"https://example.test"},
 		Resources: map[string]string{
-			"welcome": internalURL + "/welcome",
-			"big":     internalURL + "/big",
-			"redir":   internalURL + "/redirect",
-			"hang":    internalURL + "/hang",
-			"slow":    internalURL + "/slow",
-			"fast":    internalURL + "/fast",
-			"partial": internalURL + "/partial",
-			"trickle": internalURL + "/trickle",
+			"welcome":  internalURL + "/welcome",
+			"big":      internalURL + "/big",
+			"flood":    internalURL + "/flood",
+			"redir":    internalURL + "/redirect",
+			"hang":     internalURL + "/hang",
+			"slow":     internalURL + "/slow",
+			"fast":     internalURL + "/fast",
+			"partial":  internalURL + "/partial",
+			"trickle":  internalURL + "/trickle",
+			"slowbody": internalURL + "/slowbody",
 		},
 	}
 	return cfg, pool
@@ -205,22 +249,33 @@ func passwordFile(t *testing.T, pw string) string {
 type env struct {
 	gwAddr string
 	pool   *x509.CertPool
+	server *Server
+	cancel context.CancelFunc
+	served chan error
 }
 
 func startGateway(t *testing.T, cfg *Config, pool *x509.CertPool) *env {
+	return startGatewaySetup(t, cfg, pool, nil)
+}
+
+func startGatewaySetup(t *testing.T, cfg *Config, pool *x509.CertPool, setup func(*Server)) *env {
 	t.Helper()
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("config invalid: %v", err)
 	}
 	srv := NewServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if setup != nil {
+		setup(srv) // configure seams before Serve begins
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ln, err := srv.Listen()
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = srv.Serve(ctx, ln) }()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx, ln) }()
 	t.Cleanup(cancel)
-	return &env{gwAddr: ln.Addr().String(), pool: pool}
+	return &env{gwAddr: ln.Addr().String(), pool: pool, server: srv, cancel: cancel, served: served}
 }
 
 func (e *env) dial(t *testing.T, opts ...func(*websocket.DialOptions)) *websocket.Conn {
@@ -305,6 +360,416 @@ func awaitClose(t *testing.T, conn *websocket.Conn) int {
 }
 
 // ---------- tests ----------
+
+// Shutdown waits for an admitted real upgrade paused after WebSocket hijack
+// but before session registration. Late registration must be rejected.
+func TestShutdownWaitsForUpgradeBeforeRegistration(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.beforeRegister = func() {
+			close(paused)
+			<-release
+		}
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgrade did not pause after hijack")
+	}
+	e.cancel()
+	select {
+	case <-e.server.shutdownStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not publish its start signal")
+	}
+	select {
+	case err := <-e.served:
+		t.Fatalf("Serve returned before admitted handler released: %v", err)
+	default:
+	}
+	// While the handler is still paused, shutdown force-closes the admitted
+	// raw transport: the peer must observe remote closure, not its own read
+	// timeout.
+	readCtx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, _, rerr := conn.Read(readCtx)
+	rcancel()
+	if rerr == nil {
+		t.Fatal("transport remained open while handler paused after shutdown")
+	}
+	if errors.Is(rerr, context.DeadlineExceeded) {
+		t.Fatal("client read timed out instead of observing remote closure")
+	}
+	// Serve must still be blocked on the reservation even after the peer has
+	// observed the remote closure.
+	select {
+	case err := <-e.served:
+		t.Fatalf("Serve returned before admitted handler released: %v", err)
+	default:
+	}
+	close(release)
+	select {
+	case err := <-e.served:
+		if err != nil {
+			t.Fatalf("Serve returned error after upgrade release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not wait for the paused upgrade handler to exit")
+	}
+	e.server.mu.Lock()
+	registered := len(e.server.sessions)
+	pending := len(e.server.pending)
+	admitted := e.server.admitted
+	e.server.mu.Unlock()
+	if registered != 0 || pending != 0 || admitted != 0 {
+		t.Fatalf("shutdown left sessions=%d pending=%d admitted=%d", registered, pending, admitted)
+	}
+}
+
+// A short drain budget with a handler still paused must surface a drain
+// timeout error from Serve instead of returning clean success.
+func TestShutdownShortBudgetSurfacesDrainError(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.drainBudget = 300 * time.Millisecond
+		srv.beforeRegister = func() {
+			close(paused)
+			<-release
+		}
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	select {
+	case <-paused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upgrade did not pause after hijack")
+	}
+	e.cancel()
+	select {
+	case err := <-e.served:
+		if err == nil {
+			t.Fatal("Serve returned success despite the drain budget expiring with a paused handler")
+		}
+		if !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("Serve error = %v, want a drain timeout", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return despite the short drain budget")
+	}
+	readCtx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _, rerr := conn.Read(readCtx)
+	rcancel()
+	if rerr == nil {
+		t.Fatal("peer observed no closure despite the short-budget pending close")
+	}
+	if errors.Is(rerr, context.DeadlineExceeded) {
+		t.Fatal("client read timed out instead of observing remote closure")
+	}
+}
+
+func TestServeWatcherExitsWhenServeTLSPrematurelyFails(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, _ := baseConfig(t, svc.URL)
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ln, err := srv.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = srv.Serve(context.Background(), ln)
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve error = %v, want listener-closed error", err)
+	}
+	select {
+	case <-srv.shutdownStarted:
+	default:
+		t.Fatal("shutdown watcher did not run after ServeTLS failed")
+	}
+}
+
+// Fill the actual bounded WSS send queue behind a stalled writer, start a
+// request only after capacity is exhausted, let its deadline expire, then
+// release the writer. The target request must get exactly REQUEST_FAILED and
+// must never emit late HEAD/BODY/RESPONSE_END frames.
+func TestRequestDeadlineWhileWaitingForQueueCapacity(t *testing.T) {
+	svc, c := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	cfg.Limits = &Limits{InFlight: 20}
+	cfg.Timeouts = &Timeouts{AuthSeconds: 10, IdleSeconds: 30, RequestSeconds: 2}
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	queueFull := make(chan struct{})
+	sessionReady := make(chan *session, 1)
+	var queueOnce sync.Once
+	var writes atomic.Int32
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.sessionWriter = func(sess *session) {
+			sessionReady <- sess
+			sess.queueWaitHook = func() { queueOnce.Do(func() { close(queueFull) }) }
+			sess.writeFn = func(ctx context.Context, msg []byte) error {
+				if writes.Add(1) <= 2 { // AUTH_OK and first response HEAD
+					return sess.conn.Write(ctx, websocket.MessageBinary, msg)
+				}
+				select {
+				case <-stalled:
+				default:
+					close(stalled)
+				}
+				select {
+				case <-release:
+					return sess.conn.Write(ctx, websocket.MessageBinary, msg)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 2, ResourceID: "flood"})
+	if f := readFrame(t, conn); f.Type != protocol.TypeResponseHead {
+		t.Fatalf("first response head: %+v", f)
+	}
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not stall before BODY queueing")
+	}
+
+	const fillerCount = 18
+	for rid := uint32(3); rid < 3+fillerCount; rid++ {
+		writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: rid, ResourceID: "flood"})
+	}
+	select {
+	case <-queueFull:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bounded send queue never filled")
+	}
+	for i := range fillerCount + 1 { // includes initial request ID 2
+		select {
+		case <-c.floodHits:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d filler requests reached the upstream fixture", i)
+		}
+	}
+
+	const targetID = uint32(1)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: targetID, ResourceID: "flood"})
+	select {
+	case <-c.floodHits: // target upstream has started; request entry is installed
+	case <-time.After(5 * time.Second):
+		t.Fatal("target request did not reach upstream")
+	}
+	sess := <-sessionReady
+	sess.mu.Lock()
+	entry := sess.inflight[targetID]
+	sess.mu.Unlock()
+	if entry == nil {
+		t.Fatal("target request was not admitted")
+	}
+	select {
+	case <-entry.ctx.Done():
+		if !errors.Is(entry.ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("target context error = %v", entry.ctx.Err())
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("target request deadline did not expire while queue was full")
+	}
+	close(release)
+
+	terminal := make(map[uint32]protocol.Frame)
+	for len(terminal) < fillerCount+2 { // IDs 2..19 plus target ID 1
+		f := readFrame(t, conn)
+		if prior, done := terminal[f.RequestID]; done {
+			t.Fatalf("frame %+v arrived after terminal %+v", f, prior)
+		}
+		if f.RequestID == targetID && f.Type != protocol.TypeRequestFailed {
+			t.Fatalf("expired target emitted non-failure frame: %+v", f)
+		}
+		switch f.Type {
+		case protocol.TypeResponseHead, protocol.TypeBodyChunk:
+		case protocol.TypeResponseEnd, protocol.TypeRequestFailed:
+			terminal[f.RequestID] = f
+		default:
+			t.Fatalf("unexpected frame while draining: %+v", f)
+		}
+	}
+	failed := terminal[targetID]
+	if failed.Type != protocol.TypeRequestFailed || failed.Reason != protocol.ReasonRequestTimeout {
+		t.Fatalf("target terminal = %+v, want REQUEST_FAILED/REQUEST_TIMEOUT", failed)
+	}
+
+	// A fresh successful request proves the queue still works after the
+	// deadline drain; any late stale frame from the expired request would
+	// break the strict sequence below.
+	const followID = uint32(50)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: followID, ResourceID: "welcome"})
+	followHead := readFrame(t, conn)
+	if followHead.Type != protocol.TypeResponseHead || followHead.RequestID != followID || followHead.Status != 200 {
+		t.Fatalf("follow-up head: %+v", followHead)
+	}
+	var followBody []byte
+	for {
+		f := readFrame(t, conn)
+		if f.RequestID != followID {
+			t.Fatalf("late frame for other request after drain: %+v", f)
+		}
+		if f.Type == protocol.TypeBodyChunk {
+			followBody = append(followBody, f.Body...)
+			continue
+		}
+		if f.Type == protocol.TypeResponseEnd {
+			break
+		}
+		t.Fatalf("unexpected follow-up frame: %+v", f)
+	}
+	if string(followBody) != "hello from internal" {
+		t.Fatalf("follow-up body = %q", followBody)
+	}
+}
+
+func TestAdmissionReservationsAndShutdownGate(t *testing.T) {
+	s := &Server{
+		connsPerIP:      make(map[string]int),
+		pending:         make(map[net.Conn]struct{}),
+		admittedChanged: make(chan struct{}),
+		sessions:        make(map[*session]struct{}),
+	}
+	for i := range maxSessions {
+		if !s.admit(fmt.Sprintf("ip-%d", i)) {
+			t.Fatalf("reservation %d unexpectedly rejected", i)
+		}
+	}
+	if s.admit("ip-over-cap") {
+		t.Fatal("reservation beyond global cap accepted")
+	}
+	s.release("ip-0", nil)
+	if !s.admit("ip-after-release") {
+		t.Fatal("reservation not admitted after capacity release")
+	}
+	for i := range maxSessions - 1 {
+		s.release(fmt.Sprintf("ip-%d", i+1), nil)
+	}
+	s.release("ip-after-release", nil)
+	s.mu.Lock()
+	s.shutting = true
+	s.mu.Unlock()
+	if s.admit("ip-after-shutdown") {
+		t.Fatal("admission accepted after shutdown began")
+	}
+	late := &session{}
+	if s.register(late, nil) {
+		t.Fatal("late session registration escaped shutdown gate")
+	}
+}
+
+// Registering a session and starting its run loop are distinct steps; shutdown
+// must abort cleanly when it wins the gap between them, and the session must
+// not arm timers afterwards.
+func TestAbortBetweenRegisterAndRun(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	gap := make(chan struct{})
+	release := make(chan struct{})
+	captured := make(chan *session, 1)
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.sessionWriter = func(sess *session) { captured <- sess }
+		srv.afterRegister = func() {
+			close(gap)
+			<-release
+		}
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	select {
+	case <-gap:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not pause after registration")
+	}
+	e.cancel() // shutdown aborts the registered session before run() started
+	sess := <-captured
+	select {
+	case <-e.server.shutdownStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not publish its start signal")
+	}
+	// Wait for the abort to actually close the transport while the handler is
+	// still paused; shutdownStarted alone only proves the transition began.
+	select {
+	case <-sess.socketClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abort did not close the transport before the handler resumed")
+	}
+	close(release)
+	select {
+	case err := <-e.served:
+		if err != nil {
+			t.Fatalf("Serve returned error after gap release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the registered session aborted")
+	}
+	sess.mu.Lock()
+	authInstalled, idleInstalled := sess.authTimer != nil, sess.idleTimer != nil
+	sess.mu.Unlock()
+	if authInstalled || idleInstalled {
+		t.Fatal("startup timers were armed after the session had already aborted")
+	}
+	readCtx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _, rerr := conn.Read(readCtx)
+	rcancel()
+	if rerr == nil {
+		t.Fatal("transport remained open after abort before run")
+	}
+	if errors.Is(rerr, context.DeadlineExceeded) {
+		t.Fatal("client read timed out instead of observing remote closure")
+	}
+}
+
+// Terminal enqueue and ID retirement are one locked FIFO commit. The real
+// WebSocket regression below forces the writer/request interleaving.
 
 func TestHappyPath(t *testing.T) {
 	svc, c := internalService(t)
@@ -438,7 +903,7 @@ func TestInFlightLimitAndTimeout(t *testing.T) {
 		t.Fatalf("want REQUEST_REJECTED(2), got %+v", f)
 	}
 	// Both hanging requests end in REQUEST_FAILED(timeout) after 1s.
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		f := readFrame(t, conn)
 		if f.Type != protocol.TypeRequestFailed || f.Reason != protocol.ReasonRequestTimeout {
 			t.Fatalf("want REQUEST_FAILED(2), got %+v", f)
@@ -472,7 +937,7 @@ func TestDisconnectCancelsUpstream(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if got := c.canceled.Load(); got != 1 {
-		t.Fatalf("upstream cancelations = %d, want 1", got)
+		t.Fatalf("upstream cancellations = %d, want 1", got)
 	}
 }
 
@@ -628,7 +1093,7 @@ func TestRequestIDReuse(t *testing.T) {
 			}
 		}
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 5, ResourceID: "welcome"})
 		drain()
 	}
@@ -661,6 +1126,7 @@ func TestInterleavedResponses(t *testing.T) {
 
 	ends := map[uint32]int{}
 	bodies := map[uint32][]byte{}
+	var endOrder []uint32
 	for len(ends) < 2 {
 		f := readFrame(t, conn)
 		switch f.Type {
@@ -668,6 +1134,7 @@ func TestInterleavedResponses(t *testing.T) {
 			bodies[f.RequestID] = append(bodies[f.RequestID], f.Body...)
 		case protocol.TypeResponseEnd:
 			ends[f.RequestID]++
+			endOrder = append(endOrder, f.RequestID)
 		case protocol.TypeResponseHead:
 		default:
 			t.Fatalf("unexpected frame %+v", f)
@@ -676,49 +1143,146 @@ func TestInterleavedResponses(t *testing.T) {
 	if ends[1] != 1 || ends[2] != 1 {
 		t.Fatalf("terminal frames: %v", ends)
 	}
+	// 断言实际顺序：后发的 fast（rid 2）必须先完成。
+	if len(endOrder) != 2 || endOrder[0] != 2 || endOrder[1] != 1 {
+		t.Fatalf("completion order = %v, want [2 1]", endOrder)
+	}
 	if string(bodies[2]) != "fast body" || string(bodies[1]) != "slow body" {
 		t.Fatalf("bodies misrouted: %q / %q", bodies[1], bodies[2])
 	}
 }
 
-// TestNoFramesAfterTerminal: once the request timer settles a request, no
-// further frame for that request ID may be sent (terminal frame is last).
+// TestNoFramesAfterTerminal：用确定阻塞的 fixture（部分响应后等待取消），
+// 不依赖滴流恰好撞上定时器；收到超时终态后立即复用同一 ID，验证没有旧帧串入。
 func TestNoFramesAfterTerminal(t *testing.T) {
 	svc, _ := internalService(t)
 	cfg, pool := baseConfig(t, svc.URL)
-	cfg.Timeouts = &Timeouts{RequestSeconds: 1}
-	cfg.Timeouts.IdleSeconds = 30 // don't let the idle timer confuse the test
+	cfg.Timeouts = &Timeouts{RequestSeconds: 1, IdleSeconds: 30}
 	e := startGateway(t, cfg, pool)
 
 	conn := e.dial(t, withOrigin("https://example.test"))
 	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
 	readFrame(t, conn)
 
-	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "trickle"})
-	var sawFailed bool
+	// /partial：先发 HEAD + 一个 BODY_CHUNK，然后阻塞直至上游被取消。
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 7, ResourceID: "partial"})
+	head := readFrame(t, conn)
+	if head.Type != protocol.TypeResponseHead {
+		t.Fatalf("want head, got %+v", head)
+	}
+	chunk := readFrame(t, conn)
+	if chunk.Type != protocol.TypeBodyChunk {
+		t.Fatalf("want chunk, got %+v", chunk)
+	}
+	// 1s 请求定时器触发：终态必须是 REQUEST_FAILED(2)。
 	for {
 		f := readFrame(t, conn)
-		if f.Type == protocol.TypeRequestFailed && f.RequestID == 1 {
-			sawFailed = true
+		if f.Type == protocol.TypeRequestFailed && f.RequestID == 7 && f.Reason == protocol.ReasonRequestTimeout {
 			break
 		}
-		if f.Type != protocol.TypeBodyChunk && f.Type != protocol.TypeResponseHead {
+		if f.Type != protocol.TypeBodyChunk {
 			t.Fatalf("unexpected frame %+v", f)
 		}
 	}
-	if !sawFailed {
-		t.Fatal("expected REQUEST_FAILED")
+
+	// 终态后立刻复用同一 ID：新请求必须完整、干净地完成。
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 7, ResourceID: "welcome"})
+	head2 := readFrame(t, conn)
+	if head2.Type != protocol.TypeResponseHead || head2.Status != 200 {
+		t.Fatalf("reused-ID request head: %+v", head2)
 	}
-	// After the terminal frame nothing more may arrive for rid 1: a further
-	// read must time out rather than deliver a late BODY_CHUNK.
-	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-	defer cancel()
-	_, _, err := conn.Read(ctx)
-	if err == nil {
-		t.Fatal("received frames after the terminal frame")
+	var body []byte
+	for {
+		f := readFrame(t, conn)
+		if f.Type == protocol.TypeBodyChunk && f.RequestID == 7 {
+			body = append(body, f.Body...)
+			continue
+		}
+		if f.Type == protocol.TypeResponseEnd && f.RequestID == 7 {
+			break
+		}
+		t.Fatalf("unexpected frame after reuse: %+v", f)
 	}
-	if websocket.CloseStatus(err) != -1 && websocket.CloseStatus(err) != 0 {
-		t.Fatalf("connection should stay open after FAILED, got close %d", websocket.CloseStatus(err))
+	if string(body) != "hello from internal" {
+		t.Fatalf("reused-ID body = %q", body)
+	}
+}
+
+// The writer is deliberately stalled on request 1's terminal frame. A second
+// request reuses the ID before the first frame is exposed; FIFO must still put
+// the old terminal before every frame from the reused ID.
+func TestImmediateRequestIDReuseWireOrder(t *testing.T) {
+	svc, c := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.sessionWriter = func(sess *session) {
+			sess.writeFn = func(ctx context.Context, msg []byte) error {
+				frame, err := protocol.Decode(msg)
+				if err == nil && frame.Type == protocol.TypeResponseEnd && frame.RequestID == 7 {
+					select {
+					case <-stalled:
+					default:
+						close(stalled)
+					}
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return sess.conn.Write(ctx, websocket.MessageBinary, msg)
+			}
+		}
+	})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 7, ResourceID: "welcome"})
+	if f := readFrame(t, conn); f.Type != protocol.TypeResponseHead {
+		t.Fatalf("first head: %+v", f)
+	}
+	if f := readFrame(t, conn); f.Type != protocol.TypeBodyChunk || string(f.Body) != "hello from internal" {
+		t.Fatalf("first body: %+v", f)
+	}
+	select {
+	case <-c.welcomeHits: // consume the first fixture arrival
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not reach the fixture")
+	}
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not stall on first terminal frame")
+	}
+
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 7, ResourceID: "welcome"})
+	select {
+	case <-c.welcomeHits:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reused request ID was not admitted upstream")
+	}
+	close(release)
+	if f := readFrame(t, conn); f.Type != protocol.TypeResponseEnd || f.RequestID != 7 {
+		t.Fatalf("first terminal must be visible before reused frames: %+v", f)
+	}
+	if f := readFrame(t, conn); f.Type != protocol.TypeResponseHead || f.RequestID != 7 {
+		t.Fatalf("reused request head: %+v", f)
+	}
+	if f := readFrame(t, conn); f.Type != protocol.TypeBodyChunk || string(f.Body) != "hello from internal" {
+		t.Fatalf("reused request body: %+v", f)
+	}
+	if f := readFrame(t, conn); f.Type != protocol.TypeResponseEnd || f.RequestID != 7 {
+		t.Fatalf("reused request terminal: %+v", f)
 	}
 }
 
@@ -750,41 +1314,185 @@ func TestPartialBodyDisconnect(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if got := c.canceled.Load(); got != 1 {
-		t.Fatalf("upstream cancelations = %d, want 1", got)
+		t.Fatalf("upstream cancellations = %d, want 1", got)
 	}
 }
 
-// TestSlowClientDropped: a client that stops reading is disconnected by the
-// per-frame write deadline; the in-flight request fails (never succeeds).
+// TestSlowClientDropped：确定性背压——测试接缝让第 N 次写阻塞直至释放，
+// 断言服务端放弃该连接、取消上游（服务端清理实证），客户端读到异常关闭。
 func TestSlowClientDropped(t *testing.T) {
-	old := writeTimeoutSeconds
-	writeTimeoutSeconds = 300 * time.Millisecond
-	defer func() { writeTimeoutSeconds = old }()
-
-	svc, _ := internalService(t)
+	svc, c := internalService(t)
 	cfg, pool := baseConfig(t, svc.URL)
-	e := startGateway(t, cfg, pool)
+	cfg.Timeouts = &Timeouts{IdleSeconds: 30} // 隔离空闲计时，只考察写阻塞路径
+
+	stalled := make(chan struct{})
+	writeErr := make(chan error, 1)
+	sessionDone := make(chan *session, 1)
+	var writes atomic.Int32
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.sessionWriter = func(sess *session) {
+			sessionDone <- sess
+			sess.writeTimeout = 300 * time.Millisecond
+			sess.writeFn = func(ctx context.Context, msg []byte) error {
+				if writes.Add(1) <= 3 { // AUTH_OK、HEAD、第一块真实写入
+					return sess.conn.Write(ctx, websocket.MessageBinary, msg)
+				}
+				close(stalled)
+				<-ctx.Done()
+				writeErr <- ctx.Err()
+				return ctx.Err()
+			}
+		}
+	})
 
 	conn := e.dial(t, withOrigin("https://example.test"))
 	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
 	readFrame(t, conn)
-	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "big"})
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 1, ResourceID: "slowbody"})
 
 	head := readFrame(t, conn)
 	if head.Type != protocol.TypeResponseHead {
 		t.Fatalf("want head, got %+v", head)
 	}
-	// Stop reading. The writer must hit the deadline and drop the socket.
+	first := readFrame(t, conn)
+	if first.Type != protocol.TypeBodyChunk {
+		t.Fatalf("want first chunk, got %+v", first)
+	}
+
+	// 下一次写必须在 production write deadline 到期；writer seam 仅等待
+	// writeLoop 传入的 ctx，不使用 sleep 或手动释放信号。
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not reach the blocked write")
+	}
+	select {
+	case err := <-writeErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked writer error = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("production write deadline did not expire")
+	}
+	sess := <-sessionDone
+	if !sess.waitDone(5 * time.Second) {
+		t.Fatal("session did not finish after write deadline")
+	}
+	select {
+	case <-c.slowCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream fixture did not observe cancellation")
+	}
+	if got := c.canceled.Load(); got != 1 {
+		t.Fatalf("server-side upstream cancellations = %d, want 1", got)
+	}
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_, _, err := conn.Read(ctx)
 		cancel()
 		if err != nil {
-			if code := websocket.CloseStatus(err); code >= 4000 && code <= 4999 && code != 1006 {
+			if code := websocket.CloseStatus(err); code >= 4000 && code <= 4999 {
 				t.Fatalf("slow client got clean close %d, want abnormal drop", code)
 			}
 			break
 		}
+	}
+}
+
+// A peer that never reads/acknowledges the WebSocket close frame must not hold
+// the server past its single absolute close budget.
+func TestCloseHandshakeWithoutPeerAckBounded(t *testing.T) {
+	svc, _ := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	ready := make(chan *session, 1)
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.sessionWriter = func(sess *session) { ready <- sess }
+	})
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	sess := <-ready
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	if err := conn.Write(ctx, websocket.MessageText, []byte("invalid")); err != nil {
+		cancel()
+		t.Fatalf("send close trigger: %v", err)
+	}
+	cancel()
+
+	// Deliberately do not call conn.Read before checking done: the client must
+	// not acknowledge the server's close frame to make this test pass.
+	start := time.Now()
+	if !sess.waitDone(5 * time.Second) {
+		t.Fatal("server session did not finish within the bounded close budget")
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("session completion took %s, exceeded shutdown budget", elapsed)
+	}
+}
+
+// Graceful close starts while a transport write is stalled. The session's
+// close deadline cancels that write, aborts the transport, cancels the fixture,
+// and signals completion without the client closing first.
+func TestGracefulCloseDeadlineAbortsStalledWrite(t *testing.T) {
+	svc, c := internalService(t)
+	cfg, pool := baseConfig(t, svc.URL)
+	cfg.Timeouts = &Timeouts{IdleSeconds: 30}
+	stalled := make(chan struct{})
+	sessionReady := make(chan *session, 1)
+	var writes atomic.Int32
+	e := startGatewaySetup(t, cfg, pool, func(srv *Server) {
+		srv.sessionWriter = func(sess *session) {
+			sessionReady <- sess
+			sess.writeTimeout = 10 * time.Second
+			sess.writeFn = func(ctx context.Context, msg []byte) error {
+				if writes.Add(1) <= 3 {
+					return sess.conn.Write(ctx, websocket.MessageBinary, msg)
+				}
+				close(stalled)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}
+	})
+
+	conn := e.dial(t, withOrigin("https://example.test"))
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeAuth, Password: []byte("correct horse")})
+	readFrame(t, conn)
+	writeFrame(t, conn, protocol.Frame{Type: protocol.TypeRequest, RequestID: 3, ResourceID: "slowbody"})
+	if frame := readFrame(t, conn); frame.Type != protocol.TypeResponseHead {
+		t.Fatalf("want response head, got %+v", frame)
+	}
+	if frame := readFrame(t, conn); frame.Type != protocol.TypeBodyChunk {
+		t.Fatalf("want first body chunk, got %+v", frame)
+	}
+	select {
+	case <-stalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not stall")
+	}
+
+	// Malformed text starts graceful protocol shutdown while the body write is
+	// already blocked. Do not close the client to trigger server cleanup.
+	writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := conn.Write(writeCtx, websocket.MessageText, []byte("invalid")); err != nil {
+		cancel()
+		t.Fatalf("send protocol error trigger: %v", err)
+	}
+	cancel()
+	sess := <-sessionReady
+	if !sess.waitDone(6 * time.Second) {
+		t.Fatal("session did not complete after graceful-close drain deadline")
+	}
+	select {
+	case <-c.slowCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream fixture did not observe graceful-close cancellation")
+	}
+	readCtx, readCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, _, err := conn.Read(readCtx)
+	readCancel()
+	if err == nil {
+		t.Fatal("transport remained open after graceful-close deadline")
 	}
 }
 
@@ -796,7 +1504,7 @@ func TestServerShutdownCancelsUpstreams(t *testing.T) {
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv := NewServer(cfg, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	ctx, cancel := context.WithCancel(context.Background())
 	ln, err := srv.Listen()
 	if err != nil {
@@ -833,7 +1541,7 @@ func TestServerShutdownCancelsUpstreams(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if got := c.canceled.Load(); got != 1 {
-		t.Fatalf("upstream cancelations after shutdown = %d, want 1", got)
+		t.Fatalf("upstream cancellations after shutdown = %d, want 1", got)
 	}
 	_ = conn.CloseNow()
 }

@@ -2,7 +2,7 @@
 
  nasws 是一个 TLS + WebSocket 网关：让浏览器客户端通过认证后，访问私有主机上一份**固定、受限的白名单环回 HTTP 资源**。Go 网关 + TypeScript 浏览器客户端 + Nix flake。
 
-> **状态：部分验证，尚未交付。** Go/TS、flake/NixOS module、CI 与验收页已有实现。本地受控验证：frozen-lockfile TS 103 测试与类型检查（TypeScript 由 bun.lock 固定）、Go race 全套与 vet、`nix flake check`（含 NixOS VM 测试对候选源码重跑）均通过。浏览器走查（`tooling/browser-e2e.ts`）覆盖 S3/S5/S7/S8/S9/S11 与 S12（仅 localStorage），以及经 Chromium 请求拦截验证的 DoH 一个成功与三个失败用例（不依赖真实 DNS）：S9 以 CDP 双 ID 关联确证浏览器收到该请求的部分帧且断开前无终态，S11 断言证书特定浏览器错误；清理经共享幂等路径确证全部进程退出。`GATEWAY_BIN` 可指向预构建交付二进制复跑同一走查。推送与 CI 验证待最终审查批准；S10 公网验收由用户执行，仍未通过。
+> **状态：部分验证，尚未交付。** Go/TS、flake/NixOS module、CI 与验收页已有实现。本地受控验证：frozen-lockfile TS 103 测试与类型检查（TypeScript 由 bun.lock 固定）、Go race 全套与 vet、`nix flake check`（含 NixOS VM 测试对候选源码重跑）均通过。浏览器走查（`tooling/browser-e2e.ts`）覆盖 S3/S5/S7/S8/S9/S11 与 S12（仅 localStorage），以及经 Chromium 请求拦截验证的 DoH 一个成功与三个失败用例（不依赖真实 DNS）：S9 以 CDP 双 ID 关联确证浏览器收到该请求的部分帧且断开前无终态，S11 断言证书特定浏览器错误；清理经共享幂等路径确证全部进程退出。`GATEWAY_BIN` 可指向预构建交付二进制复跑同一走查。已发布 feb1480（main），CI 对该 SHA 全绿（go/ts/nix 三任务，headSha 已核验）。**S10 公网验收由用户执行，仍未通过**——这是当前唯一的交付门槛。
 
 ## 安全模型（摘要）
 

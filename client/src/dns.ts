@@ -20,11 +20,46 @@ const CLOUDFLARE_DOH = "https://cloudflare-dns.com/dns-query";
 export function cloudflareDoH(fetchImpl: typeof fetch = fetch): DoHResolver {
   return async (name: string) => {
     const url = `${CLOUDFLARE_DOH}?name=${encodeURIComponent(name)}&type=AAAA`;
-    const res = await fetchImpl(url, { headers: { accept: "application/dns-json" } });
+    let res: Response;
+    try {
+      res = await fetchImpl(url, { headers: { accept: "application/dns-json" } });
+    } catch (e) {
+      throw new DiscoveryError(`DoH query failed: ${String(e)}`);
+    }
     if (!res.ok) throw new DiscoveryError(`DoH query failed: HTTP ${res.status}`);
-    const body = (await res.json()) as { Status?: number; Answer?: Array<{ type: number; data: string }> };
-    if (body.Status !== 0) throw new DiscoveryError(`DoH query returned status ${body.Status}`);
-    return (body.Answer ?? []).filter((a) => a.type === 28).map((a) => a.data);
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new DiscoveryError("DoH query returned a non-JSON body");
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      throw new DiscoveryError("DoH response is not a JSON object");
+    }
+    const status = (parsed as { Status?: unknown }).Status;
+    if (typeof status !== "number" || !Number.isInteger(status)) {
+      throw new DiscoveryError("DoH response Status is not an integer");
+    }
+    if (status !== 0) throw new DiscoveryError(`DoH query returned status ${status}`);
+    const answer = (parsed as { Answer?: unknown }).Answer;
+    if (answer === undefined) return [];
+    if (!Array.isArray(answer)) throw new DiscoveryError("DoH response Answer is not an array");
+    const records: string[] = [];
+    for (const entry of answer) {
+      if (typeof entry !== "object" || entry === null) {
+        throw new DiscoveryError("DoH Answer entry is not an object");
+      }
+      const type = (entry as { type?: unknown }).type;
+      const data = (entry as { data?: unknown }).data;
+      if (typeof type !== "number" || !Number.isInteger(type)) {
+        throw new DiscoveryError("DoH Answer entry type is not an integer");
+      }
+      if (typeof data !== "string") {
+        throw new DiscoveryError("DoH Answer entry data is not a string");
+      }
+      if (type === 28) records.push(data);
+    }
+    return records;
   };
 }
 

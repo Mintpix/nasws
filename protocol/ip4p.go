@@ -17,8 +17,12 @@ type IP4PRecord struct {
 // (groups 2-5 all zero; Teredo cannot be all-zero there). The second return
 // value is false when the text is not an IP4P record. Port 0 is rejected.
 // Callers decide whether the port is usable (e.g. browser-restricted ports).
+//
+// The text is first validated as RFC 4291 IPv6 syntax (at most one "::",
+// which must stand for at least one zero group); IP4P semantics are applied
+// only to syntactically valid addresses.
 func DecodeIP4P(aaaa string) (IP4PRecord, bool) {
-	groups := expandGroups(strings.Split(strings.ToLower(strings.TrimSpace(aaaa)), ":"))
+	groups := parseIPv6Groups(strings.ToLower(strings.TrimSpace(aaaa)))
 	if groups == nil {
 		return IP4PRecord{}, false
 	}
@@ -42,64 +46,65 @@ func DecodeIP4P(aaaa string) (IP4PRecord, bool) {
 	return IP4PRecord{Port: int(port), Address: address}, true
 }
 
-// expandGroups expands a possibly-compressed IPv6 text into exactly 8
-// 4-digit hex groups. Returns nil on invalid input.
-func expandGroups(input []string) []string {
-	if len(input) > 8 {
+// parseIPv6Groups expands a possibly-compressed IPv6 text into exactly 8
+// 4-digit hex groups, validating RFC 4291 syntax: at most one "::", which
+// must stand for at least one zero group; a lone leading or trailing colon
+// (not part of "::") is invalid. Returns nil on invalid input.
+func parseIPv6Groups(text string) []string {
+	if text == "" {
 		return nil
 	}
-	empty := 0
-	for _, g := range input {
-		if g == "" {
-			empty++
+	var left, right []string
+	if idx := strings.Index(text, "::"); idx >= 0 {
+		if strings.Contains(text[idx+2:], "::") {
+			return nil // more than one elision
 		}
-	}
-	if empty > 1 {
-		return nil
-	}
-	var groups []string
-	if empty == 1 {
-		idx := -1
-		for i, g := range input {
-			if g == "" {
-				idx = i
-				break
-			}
-		}
-		var head, tail []string
-		for _, g := range input[:idx] {
-			if g != "" {
-				head = append(head, g)
-			}
-		}
-		for _, g := range input[idx+1:] {
-			if g != "" {
-				tail = append(tail, g)
-			}
-		}
-		if len(head)+len(tail) > 7 {
+		var ok bool
+		left, ok = splitGroups(text[:idx])
+		if !ok {
 			return nil
 		}
-		groups = head
-		for i := 0; i < 8-len(head)-len(tail); i++ {
-			groups = append(groups, "0000")
+		right, ok = splitGroups(text[idx+2:])
+		if !ok {
+			return nil
 		}
-		groups = append(groups, tail...)
-	} else if len(input) == 8 {
-		groups = input
+		if len(left)+len(right) >= 8 {
+			return nil // "::" must stand for at least one group
+		}
 	} else {
-		return nil
-	}
-	for _, g := range groups {
-		if len(g) == 0 || len(g) > 4 || !isHex(g) {
+		var ok bool
+		left, ok = splitGroups(text)
+		if !ok || len(left) != 8 {
 			return nil
 		}
 	}
-	out := make([]string, 8)
-	for i, g := range groups {
+	out := make([]string, 0, 8)
+	out = append(out, left...)
+	for i := 8 - len(left) - len(right); i > 0; i-- {
+		out = append(out, "0000")
+	}
+	out = append(out, right...)
+	for i, g := range out {
 		out[i] = strings.Repeat("0", 4-len(g)) + g
 	}
 	return out
+}
+
+// splitGroups splits a colon-separated run of explicit groups; an empty run
+// yields zero groups. An empty or over-long group is invalid — in particular
+// a leading or trailing colon inside a run (e.g. ":1", "1:") is a stray
+// colon, not part of "::".
+func splitGroups(run string) ([]string, bool) {
+	if run == "" {
+		return nil, true
+	}
+	parts := strings.Split(run, ":")
+	for _, p := range parts {
+		if len(p) == 0 || len(p) > 4 || !isHex(p) {
+			return nil, false
+		}
+	}
+	return parts, true
 }
 
 func isHex(s string) bool {

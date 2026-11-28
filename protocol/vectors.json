@@ -65,6 +65,19 @@
       "name": "9 groups",
       "aaaa": "2001:0000:0000:0000:0000:1f90:0102:0304:0001",
       "expect": null
+    },
+    {
+      "name": "trailing colon: elision would fill the IPv4 low group",
+      "aaaa": "2001:0:0:0:0:1f90:102:",
+      "expect": null
+    },
+    {
+      "name": "elision fills the IPv4 low group: valid IPv6, zero IPv4 groups",
+      "aaaa": "2001:0:0:0:0:1f90::",
+      "expect": {
+        "port": 8080,
+        "address": "0.0.0.0"
+      }
     }
   ],
   "frames": [

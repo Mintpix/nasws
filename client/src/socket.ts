@@ -1,17 +1,9 @@
 /**
- * WebSocket 构造的内部接缝：仅供本仓库测试注入（例如用 ws:// 连接本地假网关）。
- * 生产代码必须保持默认实现——固定 wss:// 并由浏览器执行证书校验（SEC-01）。
+ * WebSocket 构造：生产实现固定为浏览器原生 WebSocket（SEC-01：始终 wss://，
+ * 证书校验由浏览器执行，本层不提供任何关闭校验的选项）。
+ * 测试在同步构造调用期间作用域化地替换 globalThis.WebSocket 并在 finally
+ * 恢复，不引入任何生产侧接缝。
  */
-type WebSocketFactory = (url: string) => WebSocket;
-
-let factory: WebSocketFactory | null = null;
-
-/** 仅供测试；传 null 恢复默认实现。 */
-export function setWebSocketFactoryForTests(f: WebSocketFactory | null): void {
-  factory = f;
-}
-
 export function createWebSocket(url: string): WebSocket {
-  if (factory) return factory(url);
   return new WebSocket(url);
 }

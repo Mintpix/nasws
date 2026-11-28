@@ -2,6 +2,9 @@
  * nasws 隧道客户端：WSS 连接 + 首条消息认证 + 有界多路复用的请求/响应语义。
  * 安全要求（spec ③）：始终 wss://，证书校验由浏览器执行，客户端不提供关闭校验的选项；
  * 认证成功前不发业务请求；连接断开时所有在途请求以失败结束（CON-13 客户端侧）。
+ *
+ * 生命周期：唯一的终态转换 #terminate —— 幂等，立即阻止新请求、清空凭证与
+ * 定时器/认证回调、按首错误拒绝全部在途操作、并只通知一次关闭监听器。
  */
 import {
   CloseCode,
@@ -96,8 +99,11 @@ export class NasTunnel {
   #inflight = new Map<number, inflight>();
   /** 认证消息发出后立即清空；凭证不驻留内存。 */
   #password: string | null;
+  #handshakeTimer?: ReturnType<typeof setTimeout>;
   #authResolve?: () => void;
   #authReject?: (e: TunnelError) => void;
+  /** 首个终态错误：决定关闭监听器看到什么；后续终态不得覆盖。 */
+  #closeError?: TunnelError;
   #closeListeners = new Set<(state: TunnelState, error?: TunnelError) => void>();
 
   private constructor(ws: WebSocket, password: string) {
@@ -105,6 +111,7 @@ export class NasTunnel {
     this.#password = password;
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
+      if (this.#state !== "connecting") return; // 终态已发生（如超时）
       this.#state = "authenticating";
       // 凭证作为 TLS 后首条应用消息（CON-03）；发出后立即丢弃（SEC-02）。
       const encoder = new TextEncoder();
@@ -118,9 +125,14 @@ export class NasTunnel {
       });
     };
     ws.onmessage = (event) => this.#onMessage(event);
-    ws.onclose = (event) => this.#onClose(event.code);
+    ws.onclose = (event) => {
+      const error =
+        this.#closeError ??
+        this.#errorForCloseCode(event.code, this.#state);
+      this.#terminate(error);
+    };
     ws.onerror = () => {
-      /* onclose 跟随到达，由它统一处理 */
+      /* onclose 跟随到达，由它统一进入终态 */
     };
   }
 
@@ -133,28 +145,19 @@ export class NasTunnel {
     } catch (e) {
       return Promise.reject(e);
     }
-    const url = `wss://${options.host}:${options.port}${"/ws"}`;
+    const url = `wss://${options.host}:${options.port}/ws`;
     const ws = createWebSocket(url);
+    return NasTunnel.#attach(ws, options.password, options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
+  }
+
+  static #attach(ws: WebSocket, password: string, timeoutMs: number): Promise<NasTunnel> {
     return new Promise<NasTunnel>((resolve, reject) => {
-      const tunnel = new NasTunnel(ws, options.password);
-      const timeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
-      const timer = setTimeout(() => {
-        try {
-          ws.close();
-        } catch {
-          /* already closed */
-        }
-        reject(new TunnelError("closed", "handshake or authentication timed out"));
+      const tunnel = new NasTunnel(ws, password);
+      tunnel.#authResolve = () => resolve(tunnel);
+      tunnel.#authReject = (e) => reject(e);
+      tunnel.#handshakeTimer = setTimeout(() => {
+        tunnel.#terminate(new TunnelError("closed", "handshake or authentication timed out"));
       }, timeoutMs);
-      tunnel.#authResolve = () => {
-        clearTimeout(timer);
-        tunnel.#state = "ready";
-        resolve(tunnel);
-      };
-      tunnel.#authReject = (e) => {
-        clearTimeout(timer);
-        reject(e);
-      };
     });
   }
 
@@ -188,24 +191,25 @@ export class NasTunnel {
     });
   }
 
-  /** 主动关闭；所有在途请求以失败结束。 */
+  /** 主动关闭；所有在途请求与认证以失败结束（首错误保留给监听器）。 */
   close(): void {
-    this.#ws.close(CloseCode.SERVER_SHUTDOWN, "client closing");
+    this.#terminate(new TunnelError("closed", "client closed the tunnel"), {
+      closeCode: CloseCode.SERVER_SHUTDOWN,
+      reason: "client closing",
+    });
   }
 
   #send(frame: Frame): void {
     try {
       this.#ws.send(encodeFrame(frame));
     } catch (e) {
-      const err = new TunnelError("closed", `send failed: ${String(e)}`);
-      // 认证阶段的发送失败必须立即让 connect() 的 Promise 失败。
-      this.#authReject?.(err);
-      this.#authReject = undefined;
-      this.#failAll(err);
+      // 发送失败即连接不可用：立即进入终态，不得停留在 ready/authenticating。
+      this.#terminate(new TunnelError("closed", `send failed: ${String(e)}`));
     }
   }
 
   #onMessage(event: MessageEvent): void {
+    if (this.#state === "closed") return; // 终态后的迟到帧一律忽略
     if (typeof event.data === "string") {
       // 文本帧是协议错误。
       this.#protocolViolation();
@@ -214,31 +218,43 @@ export class NasTunnel {
     let frame: Frame;
     try {
       frame = decodeFrame(new Uint8Array(event.data));
-    } catch (e) {
+    } catch {
       this.#protocolViolation();
       return;
     }
     switch (frame.type) {
-      case MessageType.AUTH_OK: {
-        this.#authResolve?.();
-        this.#authResolve = undefined;
-        this.#authReject = undefined;
-        return;
-      }
+      case MessageType.AUTH_OK:
       case MessageType.AUTH_FAIL: {
-        const e = new TunnelError("auth", "authentication failed", { closeCode: CloseCode.AUTH_FAILED });
-        this.#authReject?.(e);
-        this.#authReject = undefined;
-        this.#failAll(e);
+        // 认证结果只允许出现在认证阶段（每连接至多一次认证）。
+        if (this.#state !== "authenticating") return this.#protocolViolation();
+        if (frame.type === MessageType.AUTH_OK) {
+          if (this.#handshakeTimer) {
+            clearTimeout(this.#handshakeTimer);
+            this.#handshakeTimer = undefined;
+          }
+          const resolve = this.#authResolve;
+          this.#authResolve = undefined;
+          this.#authReject = undefined;
+          this.#state = "ready";
+          resolve?.();
+          return;
+        }
+        this.#terminate(new TunnelError("auth", "authentication failed", { closeCode: CloseCode.AUTH_FAILED }), {
+          closeCode: CloseCode.AUTH_FAILED,
+          reason: "auth failed",
+        });
         return;
       }
       case MessageType.RESPONSE_HEAD: {
+        if (this.#state !== "ready") return this.#protocolViolation();
         const entry = this.#inflight.get(frame.requestId);
         if (!entry) return this.#protocolViolation();
+        if (entry.head) return this.#protocolViolation(); // 重复 HEAD
         entry.head = { status: frame.status, headers: frame.headers };
         return;
       }
       case MessageType.BODY_CHUNK: {
+        if (this.#state !== "ready") return this.#protocolViolation();
         const entry = this.#inflight.get(frame.requestId);
         if (!entry || !entry.head) return this.#protocolViolation();
         entry.total += frame.body.length;
@@ -252,6 +268,7 @@ export class NasTunnel {
         return;
       }
       case MessageType.RESPONSE_END: {
+        if (this.#state !== "ready") return this.#protocolViolation();
         const entry = this.#inflight.get(frame.requestId);
         if (!entry || !entry.head) return this.#protocolViolation();
         this.#inflight.delete(frame.requestId);
@@ -259,8 +276,10 @@ export class NasTunnel {
         return;
       }
       case MessageType.REQUEST_REJECTED: {
+        if (this.#state !== "ready") return this.#protocolViolation();
         const entry = this.#inflight.get(frame.requestId);
         if (!entry) return this.#protocolViolation();
+        if (entry.head) return this.#protocolViolation(); // 流已开始后再拒绝是服务端违反
         this.#inflight.delete(frame.requestId);
         const what =
           frame.reason === RejectReason.OVER_IN_FLIGHT_LIMIT ? "over in-flight limit" : "unknown resource";
@@ -268,6 +287,7 @@ export class NasTunnel {
         return;
       }
       case MessageType.REQUEST_FAILED: {
+        if (this.#state !== "ready") return this.#protocolViolation();
         const entry = this.#inflight.get(frame.requestId);
         if (!entry) return this.#protocolViolation();
         this.#inflight.delete(frame.requestId);
@@ -284,43 +304,71 @@ export class NasTunnel {
     }
   }
 
-  #onClose(code: number): void {
-    const wasReady = this.#state;
-    this.#state = "closed";
-    let error: TunnelError | undefined;
+  #errorForCloseCode(code: number, prevState: TunnelState): TunnelError {
     if (code === CloseCode.AUTH_FAILED) {
-      error = new TunnelError("auth", "connection closed: auth failure", { closeCode: code });
-    } else if (code === CloseCode.PROTOCOL_ERROR) {
-      error = new TunnelError("protocol", "connection closed: protocol error", { closeCode: code });
-    } else if (code === CloseCode.IDLE_TIMEOUT) {
-      error = new TunnelError("closed", "connection closed: idle timeout", { closeCode: code });
-    } else if (code === CloseCode.SLOW_CLIENT) {
-      error = new TunnelError("closed", "connection closed: slow client", { closeCode: code });
-    } else if (wasReady !== "closed") {
-      error = new TunnelError("closed", `connection closed (code=${code})`, { closeCode: code });
+      return new TunnelError("auth", "connection closed: auth failure", { closeCode: code });
     }
-    this.#authReject?.(error ?? new TunnelError("closed", "connection closed before auth completed"));
-    this.#authReject = undefined;
-    this.#failAll(error ?? new TunnelError("closed", "connection closed"));
-    for (const listener of this.#closeListeners) {
-      listener(this.#state, error);
+    if (code === CloseCode.PROTOCOL_ERROR) {
+      return new TunnelError("protocol", "connection closed: protocol error", { closeCode: code });
     }
+    if (code === CloseCode.IDLE_TIMEOUT) {
+      return new TunnelError("closed", "connection closed: idle timeout", { closeCode: code });
+    }
+    if (code === CloseCode.SLOW_CLIENT) {
+      return new TunnelError("closed", "connection closed: slow client", { closeCode: code });
+    }
+    return new TunnelError("closed", `connection closed (code=${code}, state=${prevState})`, { closeCode: code });
   }
 
   #protocolViolation(reason?: number): void {
-    const e = new TunnelError("protocol", "protocol violation", { reason });
-    this.#failAll(e);
-    try {
-      this.#ws.close(CloseCode.PROTOCOL_ERROR, "client protocol violation");
-    } catch {
-      /* already closing */
-    }
+    this.#terminate(new TunnelError("protocol", "protocol violation", { reason }), {
+      closeCode: CloseCode.PROTOCOL_ERROR,
+      reason: "protocol error",
+    });
   }
 
-  #failAll(error: TunnelError): void {
-    for (const [rid, entry] of this.#inflight) {
-      this.#inflight.delete(rid);
-      entry.reject(error);
+  /**
+   * 唯一的终态转换：幂等。解绑 socket 处理器（迟到事件不再进入状态机）、
+   * 阻止新请求、清空凭证与认证回调、按首错误恰好一次地拒绝所有在途操作、
+   * 先关闭底层 socket，再逐个通知关闭监听器（单个监听器抛异常不影响其他
+   * 监听器与清理）。之后的迟到事件为空操作。
+   */
+  #terminate(error: TunnelError, close?: { closeCode?: number; reason?: string }): void {
+    if (this.#state === "closed") return;
+    this.#state = "closed";
+    this.#password = null;
+    if (this.#handshakeTimer) {
+      clearTimeout(this.#handshakeTimer);
+      this.#handshakeTimer = undefined;
+    }
+    this.#ws.onopen = null;
+    this.#ws.onmessage = null;
+    this.#ws.onclose = null;
+    this.#ws.onerror = null;
+    const authReject = this.#authReject;
+    this.#authResolve = undefined;
+    this.#authReject = undefined;
+    const first = this.#closeError ?? error;
+    this.#closeError ??= error;
+    const pending = [...this.#inflight.values()];
+    this.#inflight.clear();
+    for (const entry of pending) {
+      entry.reject(first);
+    }
+    authReject?.(first);
+    try {
+      this.#ws.close(close?.closeCode, close?.reason ?? "client closing");
+    } catch {
+      /* socket already closing/closed */
+    }
+    const listeners = [...this.#closeListeners];
+    this.#closeListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener(this.#state, first);
+      } catch {
+        /* 监听器异常不得影响其他监听器与清理 */
+      }
     }
   }
 }

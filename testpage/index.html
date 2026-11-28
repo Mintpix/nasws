@@ -19,7 +19,7 @@
 </head>
 <body>
 <h1>nasws 本地验收页</h1>
-<p>本页用于在 Chromium 中走完「WSS 建连 → 密码认证 → 读取白名单环回资源」的受控闭环（S1–S9、S11–S13）。部署验收（S10）见项目验收文档。</p>
+<p>本页用于在 Chromium 中走完「WSS 建连 → 密码认证 → 读取白名单环回资源」的受控闭环。自动化走查（tooling/browser-e2e.ts）覆盖 S3/S5/S7/S8/S9/S11 与 S12（仅 localStorage），以及经请求拦截的 DoH 四个用例（一个成功、三个失败）；S6 未自动化；公网验收（S10）由用户执行，见项目验收文档。</p>
 
 <fieldset>
   <legend>服务发现（可选）</legend>
